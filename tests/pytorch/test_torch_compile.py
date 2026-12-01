@@ -1260,6 +1260,396 @@ def _check_mha_compile(
                 parameter.add_(0.001)
 
 
+@pytest.mark.parametrize("backend", ["flash", "fused", "unfused"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "options, use_rope, use_padding_mask",
+    [
+        pytest.param(dict(attn_input_format="sbhd"), False, False, id="default_sbhd"),
+        pytest.param(dict(attn_input_format="bshd"), False, False, id="default_bshd"),
+        pytest.param(
+            dict(
+                attn_input_format="sbhd",
+                fuse_qkv_params=True,
+                normalization="RMSNorm",
+                activation="swiglu",
+            ),
+            False,
+            False,
+            id="fused_qkv_rms_swiglu",
+        ),
+        pytest.param(
+            dict(attn_input_format="bshd", num_gqa_groups=2, fuse_qkv_params=True),
+            True,
+            False,
+            id="gqa_rope_bshd",
+        ),
+        pytest.param(
+            dict(attn_input_format="sbhd", apply_residual_connection_post_layernorm=True),
+            False,
+            False,
+            id="post_ln",
+        ),
+        pytest.param(
+            dict(attn_input_format="bshd", parallel_attention_mlp=True),
+            False,
+            False,
+            id="parallel",
+        ),
+        pytest.param(dict(attn_input_format="sbhd", bias=False), False, False, id="no_bias"),
+        pytest.param(
+            dict(attn_input_format="sbhd", self_attn_mask_type="padding_causal"),
+            False,
+            True,
+            id="padding_mask",
+        ),
+        pytest.param(dict(attn_input_format="sbhd", layer_type="decoder"), False, False, id="decoder"),
+        pytest.param(
+            dict(
+                attn_input_format="bshd",
+                layer_type="decoder",
+                fuse_qkv_params=True,
+                rotary_pos_interleaved=True,
+            ),
+            True,
+            False,
+            id="decoder_rope_bshd",
+        ),
+    ],
+)
+def test_transformer_layer_torch_compile(
+    monkeypatch, backend, dtype, options, use_rope, use_padding_mask
+):
+    _check_transformer_layer_compile(
+        monkeypatch, backend, dtype, options, use_rope, use_padding_mask
+    )
+
+
+@pytest.mark.parametrize("backend", ["flash", "fused", "unfused"])
+@pytest.mark.parametrize("training", [True, False])
+def test_transformer_layer_torch_compile_cudagraphs(monkeypatch, backend, training):
+    if counters is None:
+        pytest.skip("Dynamo counters are unavailable")
+    counters.clear()
+    _check_transformer_layer_compile(
+        monkeypatch,
+        backend,
+        torch.bfloat16,
+        dict(attn_input_format="bshd", fuse_qkv_params=True),
+        use_rope=True,
+        use_padding_mask=False,
+        mode="reduce-overhead",
+        training=training,
+    )
+    assert not counters["inductor"]["cudagraph_skips"], "inductor skipped CUDA graphs"
+
+
+def _check_transformer_layer_compile(
+    monkeypatch,
+    backend,
+    dtype,
+    options,
+    use_rope,
+    use_padding_mask,
+    mode="default",
+    training=True,
+):
+    torch.manual_seed(1234)
+    torch._dynamo.reset()
+    _force_dpa_backend(monkeypatch, backend)
+    attn_input_format = options.get("attn_input_format", "sbhd")
+    module = te.TransformerLayer(
+        128,
+        256,
+        4,
+        hidden_dropout=0.0,
+        attention_dropout=0.0,
+        params_dtype=dtype,
+        device="cuda",
+        **options,
+    ).train(training)
+    shape = (32, 2, 128) if attn_input_format == "sbhd" else (2, 32, 128)
+    inp = torch.randn(shape, device="cuda", dtype=dtype, requires_grad=training)
+    kwargs = {}
+    grad_tensors = [inp, *module.parameters()] if training else []
+    if options.get("layer_type") == "decoder":
+        enc_shape = (48, 2, 128) if attn_input_format == "sbhd" else (2, 48, 128)
+        encoder = torch.randn(enc_shape, device="cuda", dtype=dtype, requires_grad=training)
+        kwargs["encoder_output"] = encoder
+        if training:
+            grad_tensors.append(encoder)
+    if use_padding_mask:
+        mask = torch.zeros(2, 1, 1, 32, device="cuda", dtype=torch.bool)
+        mask[0, :, :, 24:] = True
+        mask[1, :, :, 28:] = True
+        kwargs["attention_mask"] = mask
+    if use_rope:
+        kwargs["rotary_pos_emb"] = te.RotaryPositionEmbedding(
+            32, rotary_percent=0.5, interleaved=options.get("rotary_pos_interleaved", False)
+        )(48)
+    compiled = torch.compile(module, fullgraph=True, mode=mode)
+
+    def run(fn, output_grad=None, *, compiled_run=False):
+        with torch.set_grad_enabled(training):
+            output = fn(inp, **kwargs)
+        if not training and compiled_run:
+            assert not output.requires_grad
+        if training:
+            if output_grad is None:
+                output_grad = torch.randn_like(output)
+            output.backward(output_grad)
+        captured = [output.detach().clone()]
+        for tensor in grad_tensors:
+            assert tensor.grad is not None
+            captured.append(tensor.grad.clone())
+            tensor.grad = None
+        return captured, output_grad
+
+    tols = dtype_tols(dtype)
+    for _ in range(3):
+        torch.compiler.cudagraph_mark_step_begin()
+        actual, output_grad = run(compiled, compiled_run=True)
+        _assert_dpa_backend(backend)
+        expected, _ = run(module, output_grad)
+        for result, reference in zip(actual, expected):
+            torch.testing.assert_close(
+                result,
+                reference,
+                rtol=tols["rtol"],
+                atol=max(tols["atol"], 1e-3 * reference.abs().max().item()),
+            )
+        with torch.no_grad():
+            inp.copy_(torch.randn_like(inp))
+            for parameter in module.parameters():
+                parameter.add_(0.001)
+
+    if not training:
+        with torch.inference_mode():
+            torch.compiler.cudagraph_mark_step_begin()
+            out = compiled(inp, **kwargs)
+            assert not out.requires_grad
+
+
+@pytest.mark.parametrize("bias_dropout_fusion", [True, False])
+def test_transformer_layer_torch_compile_dropout_and_droppath(monkeypatch, bias_dropout_fusion):
+    """Dropout, DropPath, AMP, and train/eval switching compile fullgraph."""
+    torch.manual_seed(0)
+    torch._dynamo.reset()
+    monkeypatch.setenv("NVTE_BIAS_DROPOUT_FUSION", "1" if bias_dropout_fusion else "0")
+    layer = te.TransformerLayer(
+        128,
+        256,
+        4,
+        hidden_dropout=0.1,
+        attention_dropout=0.0,
+        drop_path_rate=0.1,
+        params_dtype=torch.float32,
+        device="cuda",
+    )
+
+    def fn(x):
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            return layer(x)
+
+    compiled = torch.compile(fn, fullgraph=True)
+    x = torch.randn(32, 2, 128, device="cuda", dtype=torch.float32, requires_grad=True)
+    out = compiled(x)
+    out.sum().backward()
+    assert x.grad is not None
+
+    layer.eval()
+    with torch.no_grad():
+        eval_out = compiled(x.detach())
+        assert not eval_out.requires_grad
+
+    layer.train()
+    layer.zero_grad(set_to_none=True)
+    x.grad = None
+    out = compiled(x)
+    out.sum().backward()
+    assert x.grad is not None
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+@pytest.mark.parametrize("fuse_qkv_params", [False, True])
+@pytest.mark.parametrize("compile_mode", _compile_modes)
+def test_transformer_layer_torch_compile_fp8(fuse_qkv_params, compile_mode):
+    """TransformerLayer compiles fullgraph under FP8 te.autocast with zero-copy split QKV."""
+    torch.manual_seed(0)
+    torch._dynamo.reset()
+    dtype = torch.bfloat16
+    layer = te.TransformerLayer(
+        128,
+        256,
+        4,
+        hidden_dropout=0.0,
+        attention_dropout=0.0,
+        fuse_qkv_params=fuse_qkv_params,
+        params_dtype=dtype,
+        device="cuda",
+    )
+    ref_layer = copy.deepcopy(layer)
+    fp8_recipe = recipe.Float8CurrentScaling()
+    ref_recipe = recipe.Float8CurrentScaling()
+
+    def fn(x, is_first):
+        with te.autocast(recipe=fp8_recipe):
+            return layer(x, is_first_microbatch=is_first)
+
+    def ref_fn(x, is_first):
+        with te.autocast(recipe=ref_recipe):
+            return ref_layer(x, is_first_microbatch=is_first)
+
+    if compile_mode == "reduce-overhead":
+        _cudagraph_warmup(
+            lambda x: fn(x, True),
+            torch.randn(32, 2, 128, device="cuda", dtype=dtype, requires_grad=True),
+            backward=True,
+        )
+        layer.zero_grad(set_to_none=True)
+        layer.load_state_dict(ref_layer.state_dict())
+        fp8_recipe = recipe.Float8CurrentScaling()
+
+    compiled = torch.compile(fn, fullgraph=True, mode=compile_mode)
+    with _assert_no_cudagraph_skips(compile_mode == "reduce-overhead"):
+        for step in range(3):
+            if compile_mode == "reduce-overhead":
+                torch.compiler.cudagraph_mark_step_begin()
+            cached_workspace = None
+            for microbatch in range(2):
+                base = torch.randn(32, 2, 128, device="cuda", dtype=dtype)
+                x = base.clone().requires_grad_(True)
+                ref_x = base.clone().requires_grad_(True)
+                grad = torch.randn_like(base)
+                is_first = microbatch == 0
+                layer.zero_grad(set_to_none=True)
+                ref_layer.zero_grad(set_to_none=True)
+                profile = (
+                    not fuse_qkv_params
+                    and compile_mode == "default"
+                    and step == 2
+                    and microbatch == 1
+                )
+                with (
+                    torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU])
+                    if profile
+                    else contextlib.nullcontext()
+                ) as prof:
+                    out = compiled(x, is_first).clone()
+                    out.backward(grad)
+                if profile:
+                    cats = sum(e.count for e in prof.key_averages() if e.key == "aten::cat")
+                    assert cats == 0
+                workspace = layer.self_attention.layernorm_qkv._fp8_workspaces["weight"]
+                if is_first:
+                    cached_workspace = workspace
+                else:
+                    assert workspace is cached_workspace
+                ref_out = ref_fn(ref_x, is_first)
+                ref_out.backward(grad)
+                torch.testing.assert_close(out, ref_out, atol=5e-2, rtol=5e-2)
+                torch.testing.assert_close(x.grad, ref_x.grad, atol=5e-2, rtol=5e-2)
+                for param, ref_param in zip(layer.parameters(), ref_layer.parameters()):
+                    torch.testing.assert_close(param.grad, ref_param.grad, atol=5e-2, rtol=5e-2)
+            with torch.no_grad():
+                for param, ref_param in zip(layer.parameters(), ref_layer.parameters()):
+                    param.add_(0.001)
+                    ref_param.add_(0.001)
+
+
+def test_transformer_layer_torch_compile_kv_cache():
+    """KV-cache decoding through TransformerLayer compiles fullgraph and matches eager."""
+    from transformer_engine.pytorch.attention import InferenceParams
+
+    torch.manual_seed(0)
+    torch._dynamo.reset()
+    dtype = torch.bfloat16
+    layer = te.TransformerLayer(
+        128,
+        256,
+        4,
+        layer_number=1,
+        hidden_dropout=0.0,
+        attention_dropout=0.0,
+        attn_input_format="bshd",
+        self_attn_mask_type="padding_causal",
+        params_dtype=dtype,
+        device="cuda",
+    ).eval()
+
+    def make_cache():
+        cache = InferenceParams(
+            max_batch_size=2,
+            max_sequence_length=32,
+            num_heads_kv=4,
+            head_dim_k=32,
+            dtype=dtype,
+            qkv_format="bshd",
+            max_ctx_len=32,
+        )
+        cache.pre_step({0: 4, 1: 4})
+        return cache
+
+    prefill = torch.randn(2, 4, 128, device="cuda", dtype=dtype)
+    decode = torch.randn(2, 1, 128, device="cuda", dtype=dtype)
+    compiled_cache = make_cache()
+    eager_cache = make_cache()
+    with torch.no_grad():
+        layer(prefill, inference_params=compiled_cache)
+        layer(prefill, inference_params=eager_cache)
+        compiled_cache.pre_step({0: 1, 1: 1})
+        eager_cache.pre_step({0: 1, 1: 1})
+        compiled = torch.compile(layer, fullgraph=True)
+        out = compiled(decode, inference_params=compiled_cache)
+        ref = layer(decode, inference_params=eager_cache)
+    assert not out.requires_grad
+    torch.testing.assert_close(out, ref, **dtype_tols(dtype))
+
+
+def test_transformer_layer_torch_compile_stacked():
+    """Stacked TransformerLayers compile into a single full graph matching eager."""
+    torch.manual_seed(0)
+    torch._dynamo.reset()
+    dtype = torch.bfloat16
+    layers = torch.nn.ModuleList(
+        [
+            te.TransformerLayer(
+                128,
+                256,
+                4,
+                layer_number=idx + 1,
+                hidden_dropout=0.0,
+                attention_dropout=0.0,
+                params_dtype=dtype,
+                device="cuda",
+            )
+            for idx in range(2)
+        ]
+    )
+    ref_layers = copy.deepcopy(layers)
+
+    def forward(stack, x):
+        for layer in stack:
+            x = layer(x)
+        return x
+
+    compiled = torch.compile(lambda x: forward(layers, x), fullgraph=True)
+    base = torch.randn(32, 2, 128, device="cuda", dtype=dtype)
+    x = base.clone().requires_grad_(True)
+    ref_x = base.clone().requires_grad_(True)
+    grad = torch.randn_like(base)
+
+    out = compiled(x)
+    out.backward(grad)
+    ref_out = forward(ref_layers, ref_x)
+    ref_out.backward(grad)
+
+    torch.testing.assert_close(out, ref_out, **dtype_tols(dtype))
+    torch.testing.assert_close(x.grad, ref_x.grad, **dtype_tols(dtype))
+    for param, ref_param in zip(layers.parameters(), ref_layers.parameters()):
+        torch.testing.assert_close(param.grad, ref_param.grad, **dtype_tols(dtype))
+
+
 def test_dpa_torch_compile_fused_op_unavailable(monkeypatch):
     """Without the fused attention custom op, FusedAttention is an eager island
     and everything around it is compiled: DotProductAttention traces up to the
