@@ -3,9 +3,10 @@
 # See LICENSE for license information.
 
 """Transformer."""
+from contextlib import nullcontext
 import os
 import warnings
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 
@@ -16,6 +17,7 @@ from transformer_engine.pytorch.attention.inference import InferenceParams
 from transformer_engine.pytorch.device import te_device_type
 from transformer_engine.pytorch.jit import (
     warmup_jit_bias_dropout_add_all_dtypes,
+    bias_dropout_add,
     get_bias_dropout_add,
     bias_dropout_add_fused_train,
     bias_dropout_add_fused_inference,
@@ -23,6 +25,7 @@ from transformer_engine.pytorch.jit import (
 from transformer_engine.pytorch.utils import (
     cast_if_needed,
     get_default_init_method,
+    gpu_autocast_ctx,
     torch_get_autocast_gpu_dtype,
     torch_is_autocast_gpu_enabled,
 )
@@ -41,6 +44,27 @@ warnings.filterwarnings("module", category=DeprecationWarning, module="transform
 
 
 __all__ = ["TransformerLayer"]
+
+
+def _validate_bool_attention_mask(
+    mask: Union[torch.Tensor, Sequence[torch.Tensor]],
+    label: str,
+) -> None:
+    if isinstance(mask, torch.Tensor):
+        if mask.dtype != torch.bool:
+            raise TypeError(
+                f"{label} must be a boolean tensor or a list/tuple of boolean "
+                f"tensors, but got {mask.dtype}"
+            )
+        return
+    non_bool_dtypes = [
+        (i, tensor.dtype) for i, tensor in enumerate(mask) if tensor.dtype != torch.bool
+    ]
+    if non_bool_dtypes:
+        raise TypeError(
+            f"{label} must be a boolean tensor or a list/tuple of boolean "
+            f"tensors, but found non-bool dtypes at indices: {non_bool_dtypes}"
+        )
 
 
 class DropPath(torch.nn.Module):
@@ -77,6 +101,18 @@ class TransformerLayer(torch.nn.Module):
 
         Argument :attr:`attention_mask` in the :meth:`forward` call is only used when
         :attr:`self_attn_mask_type` includes ``"padding"`` or ``"arbitrary"``.
+
+    .. note::
+
+        ``torch.compile(fullgraph=True)`` supports single-GPU FP16/BF16 encoder
+        and decoder layers (including ``te.autocast`` for linear projections,
+        GQA, rotary embeddings, ``parallel_attention_mlp``,
+        ``apply_residual_connection_post_layernorm``, ``drop_path_rate``, and
+        KV-cache decoding) across the FlashAttention 2, fused cuDNN, and unfused
+        backends. The underlying projection, MLP, and attention modules retain
+        their own compilation restrictions. ``output_layernorm=True``, Q/K
+        normalization, attention checkpointing, FP8 attention, and context
+        parallelism are not supported with ``fullgraph=True``.
 
     Parameters
     ----------
@@ -874,31 +910,11 @@ class TransformerLayer(torch.nn.Module):
             thd_attention_policies is None
             and ("padding" in self_attn_mask_type or self_attn_mask_type == "arbitrary")
         ) and attention_mask is not None:
-            if not all(attention_mask[i].dtype == torch.bool for i in range(len(attention_mask))):
-                non_bool_dtypes = [
-                    (i, attention_mask[i].dtype)
-                    for i in range(len(attention_mask))
-                    if attention_mask[i].dtype != torch.bool
-                ]
-                raise TypeError(
-                    "Attention mask must be a boolean tensor or a list/tuple of boolean "
-                    f"tensors, but found non-bool dtypes at indices: {non_bool_dtypes}"
-                )
+            _validate_bool_attention_mask(attention_mask, "Attention mask")
         if (
             "padding" in enc_dec_attn_mask_type or enc_dec_attn_mask_type == "arbitrary"
         ) and enc_dec_attn_mask is not None:
-            if not all(
-                enc_dec_attn_mask[i].dtype == torch.bool for i in range(len(enc_dec_attn_mask))
-            ):
-                non_bool_dtypes = [
-                    (i, enc_dec_attn_mask[i].dtype)
-                    for i in range(len(enc_dec_attn_mask))
-                    if enc_dec_attn_mask[i].dtype != torch.bool
-                ]
-                raise TypeError(
-                    "Encoder-decoder attention mask must be boolean tensor(s), "
-                    f"but found non-bool dtypes at indices: {non_bool_dtypes}"
-                )
+            _validate_bool_attention_mask(enc_dec_attn_mask, "Encoder-decoder attention mask")
 
         # For AMP
         if torch_is_autocast_gpu_enabled():
@@ -1006,6 +1022,12 @@ class TransformerLayer(torch.nn.Module):
             and bias.numel() != 0
             and not is_in_onnx_export_mode()
         ):
+            if torch.compiler.is_compiling():
+                ctx = gpu_autocast_ctx(enabled=False) if self.bias_dropout_fusion else nullcontext()
+                with ctx:
+                    return bias_dropout_add(
+                        hidden_state, bias, residual, self.hidden_dropout, self.training
+                    )
             if self.bias_dropout_fusion:
                 if self.training:
                     bias_dropout_add_func = bias_dropout_add_fused_train
