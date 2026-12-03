@@ -3476,6 +3476,53 @@ class TestBasicOps:
                 op_kwargs={model_bad[1]: {OUTPUT_BUFFER_KEY: bad}},
             )
 
+    @pytest.mark.parametrize("quantization", ("fp8_current_scaling", "mxfp8", "fp8_block_scaling"))
+    def test_grouped_linear_quantized_grad_output(
+        self,
+        *,
+        quantization: str,
+        dtype: torch.dtype = torch.bfloat16,
+        device: torch.device = "cuda",
+    ) -> None:
+        """GroupedLinear backward with quantized grad_output from a following op."""
+        group_size, hidden = 3, 128
+        split_sizes = torch.tensor([128, 256, 128], dtype=torch.int64, device=device)
+        shape = (int(split_sizes.sum()), hidden)
+        maybe_skip_quantization(quantization, dims=shape, device=device, dtype=dtype)
+
+        fc1 = te_ops.GroupedLinear(
+            group_size, hidden, hidden, bias=True, device=device, dtype=dtype
+        )
+        gelu = te_ops.GELU()
+        fc2 = te_ops.GroupedLinear(
+            group_size, hidden, hidden, bias=True, device=device, dtype=dtype
+        )
+        params = list(fc1.parameters()) + list(fc2.parameters())
+
+        x_ref = (0.1 * torch.randn(shape, dtype=dtype, device=device)).requires_grad_(True)
+        dy = 0.1 * torch.randn(shape, dtype=dtype, device=device)
+        recipe = make_recipe(quantization)
+
+        with te.autocast(enabled=True, recipe=recipe):
+            y_ref = fc2(gelu(fc1(x_ref, split_sizes)), split_sizes)
+        y_ref.backward(dy)
+        param_grads_ref = [p.grad.clone() for p in params]
+
+        fc1.zero_grad(set_to_none=True)
+        fc2.zero_grad(set_to_none=True)
+
+        x = x_ref.detach().clone().requires_grad_(True)
+        model = te_ops.Sequential(fc1, gelu, fc2)
+        with te.autocast(enabled=True, recipe=recipe):
+            y = model(x, split_sizes, split_sizes)
+        y.backward(dy)
+
+        tols = quantization_tols(quantization)
+        assert_close(y, y_ref, **tols)
+        assert_close(x.grad, x_ref.grad, **tols)
+        for param, grad_ref in zip(params, param_grads_ref):
+            assert_close(param.grad, grad_ref, **tols)
+
     @pytest.mark.parametrize("in_shape", ((71, 192), (5, 7, 128)))
     @pytest.mark.parametrize("input_requires_grad", (False, True))
     @pytest.mark.parametrize("scales_requires_grad", (False, True))
