@@ -35,8 +35,8 @@ on each call. The kinds -- and how each represents its field as op inputs:
 
   * ``TENSOR`` -- a plain ``Tensor`` / ``Optional[Tensor]``: one tensor slot.
   * ``TENSOR_OR_QUANTIZED`` -- a field that may be a plain tensor, a bare
-    quantized storage, or ``None``: three slots (the tensor, its flat inner
-    buffers, and a ``__kind__`` tag) so a quantized tensor crosses as its buffers.
+    quantized storage, or ``None``: four slots (the tensor, its flat inner
+    buffers, a metadata bundle, and lifted ``SymInt[]`` shape dims).
   * ``SIMPLE`` -- every remaining simple value (scalars, enums, sizes,
     quantizers -- value-opaque constants baked into the graph -- and nested
     collections of them), gathered into one shared ``OpaqueValueBundle`` slot.
@@ -305,17 +305,48 @@ except ImportError:  # pragma: no cover
 # --------------------------------------------------------------------------- #
 
 
-def _storage_flatten(
-    value: Any, extra_meta: Optional[Dict[str, Any]] = None
-) -> Tuple["OpaqueValueBundle", List[torch.Tensor]]:
-    """Split a ``QuantizedTensor`` / bare storage into ``(meta, Tensor[])``.
+_SYMINT_TAG = "__te_symint__"
+_TORCH_SIZE_TAG = "__te_torch_size__"
 
-    The flatten context (embedding the value-opaque quantizer) plus inner names
-    and -- for a wrapper subclass -- the outer geometry are stashed in the bundle
-    so :func:`_storage_unflatten` can rebuild without PyTorch's ``outer_size``.
-    ``extra_meta`` is merged in before the bundle is built (so its ``_frozen``
-    hash key stays consistent) -- used to tag the tensor-or-quantized slot ``__kind__``.
-    """
+
+def _extract_symints(obj: Any, symints: List[int]) -> Any:
+    # Under Dynamo, SymNodeVariable reports isinstance(x, int) == True and
+    # isinstance(x, torch.SymInt) == False, so lift every plain int/SymInt.
+    if isinstance(obj, (int, torch.SymInt)) and not isinstance(obj, (bool, Enum)):
+        idx = len(symints)
+        symints.append(obj)
+        return (_SYMINT_TAG, idx)
+    if isinstance(obj, torch.Size):
+        if not obj:
+            return obj
+        return (_TORCH_SIZE_TAG, tuple(_extract_symints(v, symints) for v in obj))
+    if isinstance(obj, tuple):
+        return tuple(_extract_symints(v, symints) for v in obj)
+    if isinstance(obj, list):
+        return [_extract_symints(v, symints) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _extract_symints(v, symints) for k, v in obj.items()}
+    return obj
+
+
+def _restore_symints(obj: Any, symints: Sequence[int]) -> Any:
+    if isinstance(obj, tuple):
+        if len(obj) == 2 and obj[0] == _SYMINT_TAG:
+            return symints[obj[1]]
+        if len(obj) == 2 and obj[0] == _TORCH_SIZE_TAG:
+            return torch.Size([_restore_symints(v, symints) for v in obj[1]])
+        return tuple(_restore_symints(v, symints) for v in obj)
+    if isinstance(obj, list):
+        return [_restore_symints(v, symints) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _restore_symints(v, symints) for k, v in obj.items()}
+    return obj
+
+
+def _storage_flatten_dict(
+    value: Any, extra_meta: Optional[Dict[str, Any]] = None
+) -> Tuple[Dict[str, Any], List[torch.Tensor], List[int]]:
+    """Split a ``QuantizedTensor`` / bare storage into ``(meta_dict, Tensor[], SymInt[])``."""
     inner_names, ctx = value.__tensor_flatten__()
     meta = dict(ctx)
     meta["_inner_names"] = list(inner_names)
@@ -323,18 +354,42 @@ def _storage_flatten(
         meta["_outer_shape"] = torch.Size(value.shape)
     if extra_meta:
         meta.update(extra_meta)
+    symints: List[int] = []
+    meta = _extract_symints(meta, symints)
     tensors = [getattr(value, name) for name in inner_names]
-    return OpaqueValueBundle(meta), tensors
+    return meta, tensors, symints
 
 
-def _storage_unflatten(meta: "OpaqueValueBundle", tensors: List[torch.Tensor]) -> Any:
-    """Inverse of :func:`_storage_flatten`."""
-    meta_dict = meta._data
+def _storage_flatten(
+    value: Any, extra_meta: Optional[Dict[str, Any]] = None
+) -> Tuple["OpaqueValueBundle", List[torch.Tensor], List[int]]:
+    """Split a ``QuantizedTensor`` / bare storage into ``(meta, Tensor[], SymInt[])``."""
+    meta, tensors, symints = _storage_flatten_dict(value, extra_meta)
+    return OpaqueValueBundle(meta), tensors, symints
+
+
+def _storage_unflatten_dict(
+    meta_dict: Dict[str, Any],
+    tensors: List[torch.Tensor],
+    symints: Sequence[int] = (),
+) -> Any:
+    """Inverse of :func:`_storage_flatten_dict`."""
+    if symints:
+        meta_dict = _restore_symints(meta_dict, symints)
     inner_names = meta_dict["_inner_names"]
     inner = dict(zip(inner_names, tensors))
     outer_shape = meta_dict.get("_outer_shape")
     stride = make_contiguous_strides_for(tuple(outer_shape)) if outer_shape is not None else None
-    return QuantizedTensorStorage.__tensor_unflatten__(inner, meta_dict, outer_shape, stride)
+    return meta_dict["cls"].__tensor_unflatten__(inner, meta_dict, outer_shape, stride)
+
+
+def _storage_unflatten(
+    meta: "OpaqueValueBundle",
+    tensors: List[torch.Tensor],
+    symints: Sequence[int] = (),
+) -> Any:
+    """Inverse of :func:`_storage_flatten`."""
+    return _storage_unflatten_dict(meta._data, tensors, symints)
 
 
 # --------------------------------------------------------------------------- #
@@ -370,7 +425,7 @@ class _FieldKind(Enum):
     """How one dataclass field crosses the custom-op boundary."""
 
     TENSOR = "tensor"  # one ``Tensor`` / ``Tensor?`` slot
-    TENSOR_OR_QUANTIZED = "tensor_or_quantized"  # 3 slots: tensor / inner / meta
+    TENSOR_OR_QUANTIZED = "tensor_or_quantized"  # 4 slots: tensor / inner / meta / symints
     PROCESS_GROUP = "process_group"  # c10d group name inside the shared bundle
     SIMPLE = "simple"  # value carried verbatim inside the shared bundle
     UNSUPPORTED = "unsupported"  # no slots; only a trivial value may cross
@@ -417,12 +472,43 @@ class _FieldPlan:
     slot_indices: Tuple[int, ...] = ()
 
 
+def _storage_base_types() -> Tuple[type, ...]:
+    from ..tensor.storage.grouped_tensor_storage import (  # pylint: disable=import-outside-toplevel
+        GroupedTensorStorage,
+    )
+
+    return (QuantizedTensorStorage, GroupedTensorStorage)
+
+
+def _is_tensor_storage(value: Any) -> bool:
+    if isinstance(value, QuantizedTensorStorage):
+        return True
+    return isinstance(value, _storage_base_types())
+
+
 def _is_tensor_storage_union(annot: Any) -> bool:
-    """Whether ``annot`` is exactly the tensor-or-quantized union."""
+    """Whether ``annot`` is a tensor-or-storage union."""
     if not _is_union(annot):
         return False
     members = frozenset(a for a in get_args(annot) if a is not type(None))
-    return members == _TQ_MEMBERS
+    if members == _TQ_MEMBERS:
+        return True
+    allowed = _TQ_MEMBERS | frozenset(_storage_base_types())
+    return torch.Tensor in members and len(members) >= 2 and members <= allowed
+
+
+def _has_tensor_or_storage_member(annot: Any) -> bool:
+    storage_types = (torch.Tensor,) + _storage_base_types()
+    stripped, _ = _strip_optional(annot)
+    if isinstance(stripped, type) and issubclass(stripped, storage_types):
+        return True
+    if _is_union(annot):
+        return any(
+            isinstance(m, type) and issubclass(m, storage_types)
+            for m in get_args(annot)
+            if m is not type(None)
+        )
+    return False
 
 
 def _is_process_group_annot(annot: Any) -> bool:
@@ -463,6 +549,7 @@ def _parse_field(name: str, annot: Any) -> _FieldPlan:
             _SlotSpec(name, "Tensor?"),
             _SlotSpec(name + "__tensors", "Tensor[]"),
             _SlotSpec(name + "__meta", _OPAQUE_VALUE_BUNDLE_TYPE_NAME),
+            _SlotSpec(name + "__symints", "SymInt[]"),
         )
         return _FieldPlan(name, _FieldKind.TENSOR_OR_QUANTIZED, slots)
     stripped, is_optional = _strip_optional(annot)
@@ -472,16 +559,11 @@ def _parse_field(name: str, annot: Any) -> _FieldPlan:
     # A union mixing tensor types with anything else is a malformed signature
     # (e.g. a bare quantized-storage Optional, or Tensor | int): reject it at
     # registration instead of silently degrading to an unsupported field.
-    if _is_union(annot):
-        members = [a for a in get_args(annot) if a is not type(None)]
-        if any(
-            isinstance(m, type) and issubclass(m, (torch.Tensor, QuantizedTensorStorage))
-            for m in members
-        ):
-            raise TypeError(
-                f"field {name!r}: union {annot!r} is not a supported tensor "
-                "signature; use Tensor, Optional[Tensor], or TensorOrQuantized."
-            )
+    if _is_union(annot) and _has_tensor_or_storage_member(annot):
+        raise TypeError(
+            f"field {name!r}: union {annot!r} is not a supported tensor "
+            "signature; use Tensor, Optional[Tensor], or TensorOrQuantized."
+        )
     if _is_process_group_annot(annot):
         return _FieldPlan(name, _FieldKind.PROCESS_GROUP, ())
     if _is_simple_annot(annot):
@@ -499,12 +581,13 @@ def _is_trivial(value: Any) -> bool:
 
 
 def _pack_tensor_or_quantized(field: _FieldPlan, value: Any, slots: List[Any]) -> None:
-    """Fill a tensor-or-quantized field's three slots from its runtime value."""
-    tensor_idx, inner_idx, meta_idx = field.slot_indices
+    """Fill a tensor-or-quantized field's four slots from its runtime value."""
+    tensor_idx, inner_idx, meta_idx, symints_idx = field.slot_indices
     if value is None:
         slots[tensor_idx] = None
         slots[inner_idx] = []
         slots[meta_idx] = _TQ_META_NONE
+        slots[symints_idx] = []
     elif isinstance(value, torch.Tensor):
         # Plain tensor *and* subclass (e.g. Float8Tensor) pass through the
         # ``Tensor?`` slot; subclass flattening (if any) is done by the
@@ -512,28 +595,32 @@ def _pack_tensor_or_quantized(field: _FieldPlan, value: Any, slots: List[Any]) -
         slots[tensor_idx] = value
         slots[inner_idx] = []
         slots[meta_idx] = _TQ_META_TENSOR
-    elif isinstance(value, QuantizedTensorStorage):
-        meta, tensors = _storage_flatten(value, {_TQ_KIND_KEY: _TensorOrQuantizedKind.STORAGE})
+        slots[symints_idx] = []
+    elif _is_tensor_storage(value):
+        meta, tensors, symints = _storage_flatten(
+            value, {_TQ_KIND_KEY: _TensorOrQuantizedKind.STORAGE}
+        )
         slots[tensor_idx] = None
         slots[inner_idx] = tensors
         slots[meta_idx] = meta
+        slots[symints_idx] = symints
     else:
         raise TypeError(
-            f"field {field.name!r} expected None, torch.Tensor, or "
-            f"QuantizedTensorStorage, got {type(value).__name__}"
+            f"field {field.name!r} expected None, torch.Tensor, or tensor storage, "
+            f"got {type(value).__name__}"
         )
 
 
 def _unpack_tensor_or_quantized(field: _FieldPlan, flat: Sequence[Any]) -> Any:
     """Inverse of :func:`_pack_tensor_or_quantized`."""
-    tensor_idx, inner_idx, meta_idx = field.slot_indices
+    tensor_idx, inner_idx, meta_idx, symints_idx = field.slot_indices
     meta = flat[meta_idx]
     kind = meta._data[_TQ_KIND_KEY]
     if kind is _TensorOrQuantizedKind.NONE:
         return None
     if kind is _TensorOrQuantizedKind.TENSOR:
         return flat[tensor_idx]
-    return _storage_unflatten(meta, flat[inner_idx])
+    return _storage_unflatten_dict(meta._data, flat[inner_idx], flat[symints_idx])
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1020,8 +1107,13 @@ def _register_autograd_for_op(
     bwd_takes_grad_tuple = any(f.name == "grad_outputs" for f in bwd_plan.fields)
 
     def _setup_context(ctx, inputs, output):
+        # Match torch._library.autograd.supports_tensorlist: only lists whose elements
+        # are all Tensors (including empty []) are flattened as tensor lists; non-empty
+        # SymInt[] lists are treated as leaves and expect None grad.
         ctx.fwd_tensor_list_lengths = {
-            i: len(value) for i, value in enumerate(inputs) if isinstance(value, list)
+            i: len(value)
+            for i, value in enumerate(inputs)
+            if isinstance(value, list) and all(isinstance(v, torch.Tensor) for v in value)
         }
         fwd_obj = fwd_plan.unpack(inputs)
         spec_obj = _spec_view(fwd_obj, fwd_plan.tensor_field_names())
@@ -1103,16 +1195,19 @@ def _flatten_subclass_into_slots(
     new_args: List[Any], slot_offsets: Sequence[int], subclasses: Tuple[type, ...]
 ) -> None:
     """Rewrite each tensor-or-quantized slot group whose ``Tensor?`` slot holds an
-    instance of ``subclasses`` into the storage layout (3 slots: name / tensors / meta).
+    instance of ``subclasses`` into the storage layout.
     """
     for offset in slot_offsets:
         val = new_args[offset]
         if not isinstance(val, subclasses):
             continue
-        meta, tensors = _storage_flatten(val, {_TQ_KIND_KEY: _TensorOrQuantizedKind.STORAGE})
+        meta, tensors, symints = _storage_flatten(
+            val, {_TQ_KIND_KEY: _TensorOrQuantizedKind.STORAGE}
+        )
         new_args[offset] = None
         new_args[offset + 1] = tensors
         new_args[offset + 2] = meta
+        new_args[offset + 3] = symints
 
 
 def _make_slot_forwarder(
@@ -1193,12 +1288,13 @@ def _register_wrapper_op(
     return op_def
 
 
-def _all_quantized_tensor_subclasses() -> List[type]:
-    """Return every imported ``QuantizedTensor`` wrapper subclass."""
+def _all_tensor_subclasses() -> List[type]:
+    """Return every imported ``QuantizedTensor`` and ``GroupedTensor`` wrapper subclass."""
     import transformer_engine.pytorch.tensor  # noqa: F401  pylint: disable=import-outside-toplevel,unused-import
+    from ..tensor.grouped_tensor import GroupedTensor  # pylint: disable=import-outside-toplevel
 
     found: List[type] = []
-    stack = list(QuantizedTensor.__subclasses__())
+    stack: List[type] = [*QuantizedTensor.__subclasses__(), GroupedTensor]
     while stack:
         cls = stack.pop()
         if cls not in found:
@@ -1232,11 +1328,11 @@ def _register_op(
     tags: Sequence[torch.Tag] = (),
 ) -> _RegisteredOp:
     """Define one two-tier custom op: the base kernel, the wrapper op that lets
-    ``QuantizedTensor`` subclasses be inputs, and the passthrough registrations.
+    tensor subclasses be inputs, and the passthrough registrations.
     """
     plan = _parse_arg_type(arg_type)
     schema = f"{plan.schema_str} -> Tensor[]"
-    subclasses = _all_quantized_tensor_subclasses()
+    subclasses = _all_tensor_subclasses()
     slot_offsets = plan.tensor_or_quantized_offsets()
     namespace = getattr(torch.ops, _TE_OP_NAMESPACE)
 
