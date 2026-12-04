@@ -286,6 +286,10 @@ class MXFP8Tensor(MXFP8TensorStorage, QuantizedTensor):
         )
 
     def __repr__(self, *, tensor_contents=None):
+        # Avoid dequantizing fake/meta tensors under tracing (FakeTensor has is_meta=False).
+        data = self._rowwise_data if self._rowwise_data is not None else self._columnwise_data
+        if data is not None and (data.__class__ is not torch.Tensor or data.is_meta):
+            return safe_quantized_repr(self, "MXFP8Tensor")
         try:
             return f"MXFP8Tensor(fp8_dtype={self._fp8_dtype}, data={self.dequantize()})"
         except Exception as exc:  # pylint: disable=broad-except
@@ -545,11 +549,11 @@ class MXFP8Tensor(MXFP8TensorStorage, QuantizedTensor):
             if last_dim % 16 != 0:
                 return super().__torch_dispatch__(func, types, args, kwargs)
             rowwise_scale_inv_shape = [
-                first_dim,
+                round_up_to_nearest_multiple(first_dim, 128),
                 round_up_to_nearest_multiple(ceil_div(last_dim, MXFP8_BLOCK_SCALING_SIZE), 4),
             ]
             columnwise_scale_inv_shape = [
-                ceil_div(first_dim, MXFP8_BLOCK_SCALING_SIZE),
+                round_up_to_nearest_multiple(ceil_div(first_dim, MXFP8_BLOCK_SCALING_SIZE), 4),
                 round_up_to_nearest_multiple(last_dim, 128),
             ]
             if tensor._rowwise_data is not None:
