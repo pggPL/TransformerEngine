@@ -54,6 +54,9 @@ class OperationContext:
     # Whether backward pass is required
     requires_grad: bool = True
 
+    # Per-slot requires_grad flags for extra inputs
+    extra_inputs_requires_grad: Optional[tuple[Optional[bool], ...]] = None
+
     def save_for_backward(self, *tensors: Optional[torch.Tensor]) -> None:
         """Register tensors to be saved for the backward function
 
@@ -72,8 +75,10 @@ class FusibleOperation(torch.nn.Module, metaclass=abc.ABCMeta):
     # Each pass may provide its own custom op.
     compile_ops: tuple[Optional[Callable[..., Any]], Optional[Callable[..., Any]]] = (None, None)
 
-    def __init_subclass__(cls, **kwargs) -> None:
+    def __init_subclass__(cls, *, inherit_compile_ops: bool = False, **kwargs) -> None:
         super().__init_subclass__(**kwargs)
+        if inherit_compile_ops:
+            return
         cls._register_compile_ops()
 
     @classmethod
