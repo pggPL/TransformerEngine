@@ -981,18 +981,13 @@ TEST(SwizzleTest, GroupedVariablePersistentGrid) {
   NVTE_CHECK_CUDA(cudaGetDevice(&device));
   NVTE_CHECK_CUDA(cudaGetDeviceProperties(&properties, device));
 
-  // The variable-shape kernel launches 32 x 32 threads per CTA.
   constexpr size_t threads_per_block = 32 * 32;
   const size_t max_grid_blocks = static_cast<size_t>(properties.multiProcessorCount) *
                                  (properties.maxThreadsPerMultiProcessor / threads_per_block);
 
-  // Each wide tensor needs more columnwise CTAs than the grid can hold, with two
-  // outer tiles per logical CTA. The first tensor has one inner tile and the
-  // second has two, so a CTA crossing that boundary reuses shared memory with a
-  // different layout.
+  // Exceed the persistent grid in both columnwise and rowwise work across distinct tile layouts.
   const size_t wide_tiles = 4 * test::divide_round_up(max_grid_blocks, size_t{2}) + 2;
   const size_t width = wide_tiles * MAT_TILE_DIM_K;
-  // The tall tensor alone has twice the maximum grid size in rowwise work.
   const size_t height = 2 * max_grid_blocks * MAT_TILE_DIM_M;
   performTestGroupedSwizzleMXFP8Variable({{128, width}, {160, width}, {height, 96}});
 }

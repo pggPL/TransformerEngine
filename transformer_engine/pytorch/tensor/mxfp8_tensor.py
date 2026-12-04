@@ -286,9 +286,7 @@ class MXFP8Tensor(MXFP8TensorStorage, QuantizedTensor):
         )
 
     def __repr__(self, *, tensor_contents=None):
-        # Data-free repr for fake/meta data (exact class check: fake /
-        # functional tensors subclass Tensor); dequantizing under tracing
-        # would add guards that specialize dynamic dims.
+        # Avoid dequantizing fake/meta tensors under tracing (FakeTensor has is_meta=False).
         data = self._rowwise_data if self._rowwise_data is not None else self._columnwise_data
         if data is not None and (data.__class__ is not torch.Tensor or data.is_meta):
             return safe_quantized_repr(self, "MXFP8Tensor")
