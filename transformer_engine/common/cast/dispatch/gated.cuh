@@ -50,8 +50,9 @@ void quantize_gated_fwd_helper(const NVTETensor nvte_input, NVTETensor nvte_outp
 
   switch (output->scaling_mode) {
     case NVTE_DELAYED_TENSOR_SCALING: {
+      // Restrict the FP8 TMA kernel to FP8 outputs; non-FP8 outputs use the vectorized kernel.
       const bool use_tma_kernels =
-          (cols % 32 == 0) && is_supported_by_CC_100() &&
+          is_fp8_dtype(output->dtype()) && (cols % 32 == 0) && is_supported_by_CC_100() &&
           fp8::cast_gated_tma_fits_device</*IS_BWD=*/false, ParamOP, ActOP, nullptr>(
               input.dtype(), output->dtype());
       if (use_tma_kernels) {
