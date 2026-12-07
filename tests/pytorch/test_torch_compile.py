@@ -12,7 +12,7 @@ import subprocess
 import sys
 import textwrap
 import warnings
-from typing import Literal, NamedTuple, Union
+from typing import Literal, NamedTuple, Optional, Union
 
 import pytest
 import torch
@@ -58,8 +58,18 @@ from transformer_engine.pytorch.quantized_tensor import (
     QuantizedTensor,
     QuantizedTensorStorage,
     Quantizer,
+    prepare_for_saving,
+    restore_from_saved,
 )
-from transformer_engine.pytorch.dynamo import TensorSpec, to_tensor_spec
+from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
+from transformer_engine.pytorch.tensor.storage.grouped_tensor_storage import GroupedTensorStorage
+from transformer_engine.pytorch.dynamo import (
+    GroupedTensorSpec,
+    TensorOrQuantized,
+    TensorSpec,
+    register_custom_op,
+    to_tensor_spec,
+)
 from transformer_engine.pytorch.dynamo.fake import fake_bgrad
 from transformer_engine.pytorch import (
     is_fp8_available,
@@ -1926,6 +1936,107 @@ def test_to_tensor_spec_quantized(factory, shape):
     assert _signature(spec.create_tensor(), spec.inner_names()) == _signature(
         tensor, spec.inner_names()
     )
+
+
+def _make_bf16_grouped(cls, data):
+    m, k = data.shape
+    return cls((m, k), data.dtype, num_tensors=2, shapes=[(m // 2, k)] * 2, data=data)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_grouped_tensor_spec_and_restore():
+    data = torch.randn(32, 32, device="cuda", dtype=torch.bfloat16)
+    mk = GroupedTensorStorage.make_grouped_tensor
+    items = [
+        _make_bf16_grouped(GroupedTensor, data),
+        _make_bf16_grouped(GroupedTensorStorage, data),
+        mk(2, None, None, 32, 32, device=data.device, dtype=data.dtype),
+    ]
+    if fp8_available:
+        q = Float8CurrentScalingQuantizer(tex.DType.kFloat8E4M3, torch.device("cuda"))
+        items.extend(
+            [
+                tex.group_quantize(data, q, 2, torch.tensor([16, 16], device="cuda")),
+                mk(2, None, None, 32, 32, quantizer=q, device=data.device, dtype=data.dtype),
+            ]
+        )
+    for g in items:
+        spec = to_tensor_spec(g)
+        rebuilt = spec.create_tensor()
+        assert isinstance(spec, GroupedTensorSpec) and type(rebuilt) is type(g)
+        assert (
+            rebuilt.logical_shape == g.logical_shape
+            and rebuilt.tensor_shapes == g.tensor_shapes
+            and rebuilt.offsets == g.offsets
+            and rebuilt.scale_inv_offsets == g.scale_inv_offsets
+        )
+        if g.all_same_shape():
+            assert "uniform_shape" in spec.metadata
+            assert "shapes" not in spec.metadata["nontensor_kwargs"]
+        assert all(getattr(rebuilt, n).shape == getattr(g, n).shape for n in spec.inner_names())
+
+    def save_restore(x):
+        tensors, objects = prepare_for_saving(_make_bf16_grouped(GroupedTensorStorage, x))
+        return restore_from_saved(objects, tensors)[0].rowwise_data * 2
+
+    torch._dynamo.reset()
+    torch.testing.assert_close(torch.compile(save_restore, fullgraph=True)(data), data * 2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+def test_grouped_tensor_custom_op_compile(dynamic):
+    @dataclasses.dataclass
+    class _Args:
+        grouped: Optional[TensorOrQuantized]
+        storage: Optional[TensorOrQuantized]
+        quantized: Optional[TensorOrQuantized] = None
+
+    def _to_plain(x):
+        if isinstance(x, GroupedTensorStorage):
+            return x.rowwise_data
+        return x.dequantize(dtype=torch.bfloat16) if isinstance(x, QuantizedTensorStorage) else x
+
+    def _impl(args: _Args):
+        total = _to_plain(args.grouped) + _to_plain(args.storage)
+        if args.quantized is not None:
+            total = total + _to_plain(args.quantized)
+        return total, None, _make_bf16_grouped(GroupedTensor, total * 2)
+
+    op = register_custom_op(
+        op_name=f"test_grouped_scalar_op_{int(dynamic)}",
+        arg_type=_Args,
+        impl=_impl,
+        fake_impl=lambda a: (a.grouped.buffers["rowwise_data"], None, a.grouped),
+    )
+    q = (
+        Float8CurrentScalingQuantizer(tex.DType.kFloat8E4M3, torch.device("cuda"))
+        if fp8_available
+        else None
+    )
+
+    def _make_inputs(rows):
+        xs = [torch.randn(rows, 32, device="cuda", dtype=torch.bfloat16) for _ in range(3)]
+        return (
+            _make_bf16_grouped(GroupedTensor, xs[0]),
+            _make_bf16_grouped(GroupedTensorStorage, xs[1]),
+            q(xs[2]) if q is not None else None,
+        )
+
+    samples = [_make_inputs(r) for r in ([16, 32] if dynamic else [16])]
+    expected = [op(_Args(grouped=g, storage=s, quantized=qt)) for g, s, qt in samples]
+    torch._dynamo.reset()
+    compiled = torch.compile(
+        lambda g, s, qt: op(_Args(grouped=g, storage=s, quantized=qt)),
+        fullgraph=True,
+        dynamic=dynamic,
+    )
+    for sample, (exp_t, exp_none, exp_g) in zip(samples, expected):
+        act_t, act_none, act_g = compiled(*sample)
+        assert exp_none is None and act_none is None
+        assert isinstance(act_g, GroupedTensor) and act_g.logical_shape == exp_g.logical_shape
+        torch.testing.assert_close(act_t, exp_t)
+        torch.testing.assert_close(act_g.rowwise_data, exp_g.rowwise_data)
 
 
 # ---------------------------------------------------------------------------
