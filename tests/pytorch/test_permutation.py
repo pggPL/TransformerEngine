@@ -1726,11 +1726,7 @@ def test_permutation_index_map_empty_input(te_dtype, use_torch_compile):
     )
 
 
-# Regression tests for #3981: the index-map permute/unpermute kernels use
-# unconditional 16-byte (float4) loads and stores, so hidden_size must be a
-# positive multiple of kElementsPerAccess (16 / element size). Widths below one
-# vector or with a remainder used to launch a zero-thread kernel or touch memory
-# past the end of the row.
+# Index-map permutation requires hidden_size to be a positive multiple of 16 / sizeof(T).
 _INDEX_MAP_TORCH_DTYPES = [torch.float32, torch.float16]
 if te.is_bf16_available():
     _INDEX_MAP_TORCH_DTYPES.append(torch.bfloat16)
