@@ -30,27 +30,27 @@ constexpr int kThreadsPerBlock = 128;
 // [start_offset, start_offset + len) of a (rows, cols) matrix.
 std::pair<int, int> partial_row_tiles(int rows, int cols, size_t start_offset, size_t len) {
   if (len == 0) return {0, 0};
-  const size_t first_tile = start_offset / cols / kRowsPerTile;
-  const size_t last_tile = (start_offset + len - 1) / cols / kRowsPerTile;
+  const size_t first_tile = start_offset / static_cast<size_t>(cols) / kRowsPerTile;
+  const size_t last_tile = (start_offset + len - 1) / static_cast<size_t>(cols) / kRowsPerTile;
   return {static_cast<int>(first_tile * kRowsPerTile),
-          std::min(static_cast<int>((last_tile + 1) * kRowsPerTile), rows)};
+          static_cast<int>(std::min<size_t>((last_tile + 1) * kRowsPerTile, rows))};
 }
 
 template <typename IType, bool kWithColumnwise>
 __global__ void __launch_bounds__(kThreadsPerBlock)
     mxfp8_scaling_compute_partial_amax_kernel(const IType *input, IType *amax_rowwise,
-                                              IType *amax_colwise, int amax_rowwise_stride,
-                                              int amax_colwise_stride, int rows, int cols,
-                                              int row_offset, size_t start_offset, size_t len) {
+                                              IType *amax_colwise, size_t amax_rowwise_stride,
+                                              size_t amax_colwise_stride, size_t rows, size_t cols,
+                                              size_t row_offset, size_t start_offset, size_t len) {
   __shared__ float smem_amax_rowwise[kRowsPerTile][kColsPerTile / 32];
 
   size_t end_offset = start_offset + len;
   const IType *input_minus_offset = input - start_offset;
   int warp_idx = threadIdx.x / 32;
   int lane_idx = threadIdx.x % 32;
-  int tile_row = row_offset / kRowsPerTile + blockIdx.y;
-  int c = blockIdx.x * kColsPerTile + threadIdx.x;
-  int r = tile_row * kRowsPerTile;
+  size_t tile_row = row_offset / kRowsPerTile + blockIdx.y;
+  size_t c = static_cast<size_t>(blockIdx.x) * kColsPerTile + threadIdx.x;
+  size_t r = tile_row * kRowsPerTile;
 
   float col_amax = 0.0f;
 #pragma unroll
@@ -86,7 +86,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   int r_ = threadIdx.x / (kColsPerTile / 32);  // rows in shared memory
   int c_ = threadIdx.x % (kColsPerTile / 32);  // cols in shared memory
   r = tile_row * kRowsPerTile + r_;
-  c = blockIdx.x * kColsPerTile / 32 + c_;
+  c = static_cast<size_t>(blockIdx.x) * (kColsPerTile / 32) + c_;
   amax_rowwise[r * amax_rowwise_stride + c] = static_cast<IType>(smem_amax_rowwise[r_][c_]);
 }
 
@@ -94,19 +94,20 @@ template <typename IType, typename OType, bool kWithColumnwise>
 __global__ void __launch_bounds__(kThreadsPerBlock)
     mxfp8_scaling_partial_cast_kernel(const IType *input, OType *output_rowwise,
                                       OType *output_colwise, const e8m0_t *scale_inv_rowwise,
-                                      const e8m0_t *scale_inv_colwise, int scale_inv_rowwise_stride,
-                                      int scale_inv_colwise_stride, int rows, int cols,
-                                      int row_offset, size_t start_offset, size_t len) {
+                                      const e8m0_t *scale_inv_colwise,
+                                      size_t scale_inv_rowwise_stride,
+                                      size_t scale_inv_colwise_stride, size_t rows, size_t cols,
+                                      size_t row_offset, size_t start_offset, size_t len) {
   __shared__ float smem_scales_rowwise[kRowsPerTile][kColsPerTile / 32];
   __shared__ float smem_scales_colwise[kColsPerTile];
-  int tile_row = row_offset / kRowsPerTile + blockIdx.y;
+  size_t tile_row = row_offset / kRowsPerTile + blockIdx.y;
 
   // Load scales_rowwise
   {
     int r_ = threadIdx.x / (kColsPerTile / 32);  // rows in shared memory
     int c_ = threadIdx.x % (kColsPerTile / 32);  // cols in shared memory
-    int r = tile_row * kRowsPerTile + r_;
-    int c = blockIdx.x * kColsPerTile / 32 + c_;
+    size_t r = tile_row * kRowsPerTile + r_;
+    size_t c = static_cast<size_t>(blockIdx.x) * (kColsPerTile / 32) + c_;
     size_t idx = r * scale_inv_rowwise_stride + c;
     smem_scales_rowwise[r_][c_] = ptx::exp2f_rcp<float>(scale_inv_rowwise[idx]);
   }
@@ -114,8 +115,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   // Load scales_colwise
   if constexpr (kWithColumnwise) {
     int c_ = threadIdx.x;
-    int r = tile_row;
-    int c = blockIdx.x * kColsPerTile + c_;
+    size_t r = tile_row;
+    size_t c = static_cast<size_t>(blockIdx.x) * kColsPerTile + c_;
     size_t idx = r * scale_inv_colwise_stride + c;
     smem_scales_colwise[c_] = ptx::exp2f_rcp<float>(scale_inv_colwise[idx]);
   }
@@ -128,8 +129,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   OType *output_colwise_minus_offset = kWithColumnwise ? output_colwise - start_offset : nullptr;
   int warp_idx = threadIdx.x / 32;
   // int lane_idx = threadIdx.x % 32;
-  int c = blockIdx.x * kColsPerTile + threadIdx.x;
-  int r = tile_row * kRowsPerTile;
+  size_t c = static_cast<size_t>(blockIdx.x) * kColsPerTile + threadIdx.x;
+  size_t r = tile_row * kRowsPerTile;
 
 #pragma unroll
   for (int i = 0; i < kRowsPerTile; i++) {
@@ -152,20 +153,21 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
 void mxfp8_scaling_compute_partial_amax(const Tensor input, Tensor amax_rowwise,
                                         Tensor amax_colwise, int rows, int cols,
                                         size_t start_offset, cudaStream_t stream) {
-  NVTE_CHECK(rows % 32 == 0, "rows must be divisible by 32");
-  NVTE_CHECK(cols % 32 == 0, "cols must be divisible by 32");
+  NVTE_CHECK(rows >= 0 && rows % 32 == 0, "rows must be non-negative and divisible by 32");
+  NVTE_CHECK(cols >= 0 && cols % 32 == 0, "cols must be non-negative and divisible by 32");
 
   NVTE_CHECK(input.data.shape.size() == 1, "input must be a 1D tensor");
-  NVTE_CHECK(start_offset + input.data.shape[0] <= static_cast<size_t>(rows) * cols,
+  const size_t total_elems = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+  NVTE_CHECK(start_offset <= total_elems && input.data.shape[0] <= total_elems - start_offset,
              "Invalid start_offset");
 
   NVTE_CHECK(amax_rowwise.data.shape.size() == 2, "amax_rowwise must be a 2D tensor");
   NVTE_CHECK(amax_rowwise.data.shape[0] % rowwise_row_padding == 0,
              "Wrong padding of amax_rowwise's rows");
-  NVTE_CHECK(amax_rowwise.data.shape[0] >= rows, "Invalid rows");
+  NVTE_CHECK(amax_rowwise.data.shape[0] >= static_cast<size_t>(rows), "Invalid rows");
   NVTE_CHECK(amax_rowwise.data.shape[1] % rowwise_col_padding == 0,
              "Wrong padding of amax_rowwise's cols");
-  NVTE_CHECK(amax_rowwise.data.shape[1] >= cols / 32, "Invalid cols");
+  NVTE_CHECK(amax_rowwise.data.shape[1] >= static_cast<size_t>(cols / 32), "Invalid cols");
   NVTE_CHECK(amax_rowwise.dtype() == input.dtype(), "Wrong dtype of amax_rowwise");
 
   const bool with_columnwise = amax_colwise.has_data();
@@ -173,27 +175,28 @@ void mxfp8_scaling_compute_partial_amax(const Tensor input, Tensor amax_rowwise,
     NVTE_CHECK(amax_colwise.data.shape.size() == 2, "amax_colwise must be a 2D tensor");
     NVTE_CHECK(amax_colwise.data.shape[0] % colwise_row_padding == 0,
                "Wrong padding of amax_colwise's rows");
-    NVTE_CHECK(amax_colwise.data.shape[0] >= rows / 32, "Invalid rows");
+    NVTE_CHECK(amax_colwise.data.shape[0] >= static_cast<size_t>(rows / 32), "Invalid rows");
     NVTE_CHECK(amax_colwise.data.shape[1] % colwise_col_padding == 0,
                "Wrong padding of amax_colwise's cols");
-    NVTE_CHECK(amax_colwise.data.shape[1] >= cols, "Invalid cols");
+    NVTE_CHECK(amax_colwise.data.shape[1] >= static_cast<size_t>(cols), "Invalid cols");
     NVTE_CHECK(amax_colwise.dtype() == input.dtype(), "Wrong dtype of amax_colwise");
   }
 
   // Launch only the row tiles that hold the input, and zero the amaxes of the other row tiles.
-  int blocks_x = (cols + kColsPerTile - 1) / kColsPerTile;
+  const size_t blocks_x = (static_cast<size_t>(cols) + kColsPerTile - 1) / kColsPerTile;
   const auto [row_begin, row_end] =
       partial_row_tiles(rows, cols, start_offset, input.data.shape[0]);
   const size_t elt_size = typeToSize(input.dtype());
   auto zero_rows = [&](const Tensor &amax, size_t row_width, int begin, int end) {
     if (begin < end) {
       NVTE_CHECK_CUDA(cudaMemset2DAsync(
-          static_cast<char *>(amax.data.dptr) + begin * amax.data.shape[1] * elt_size,
+          static_cast<char *>(amax.data.dptr) +
+              static_cast<size_t>(begin) * amax.data.shape[1] * elt_size,
           amax.data.shape[1] * elt_size, 0, row_width * elt_size, end - begin, stream));
     }
   };
-  zero_rows(amax_rowwise, blocks_x * kColsPerTile / 32, 0, row_begin);
-  zero_rows(amax_rowwise, blocks_x * kColsPerTile / 32, row_end, rows);
+  zero_rows(amax_rowwise, blocks_x * (kColsPerTile / 32), 0, row_begin);
+  zero_rows(amax_rowwise, blocks_x * (kColsPerTile / 32), row_end, rows);
   if (with_columnwise) {
     zero_rows(amax_colwise, blocks_x * kColsPerTile, 0, row_begin / kRowsPerTile);
     zero_rows(amax_colwise, blocks_x * kColsPerTile, row_end / kRowsPerTile, rows / kRowsPerTile);
@@ -218,11 +221,12 @@ void mxfp8_scaling_compute_partial_amax(const Tensor input, Tensor amax_rowwise,
 void mxfp8_scaling_partial_cast(const Tensor input, Tensor output_rowwise, Tensor output_colwise,
                                 const Tensor scale_inv_rowwise, const Tensor scale_inv_colwise,
                                 int rows, int cols, size_t start_offset, cudaStream_t stream) {
-  NVTE_CHECK(rows % 32 == 0, "rows must be divisible by 32");
-  NVTE_CHECK(cols % 32 == 0, "cols must be divisible by 32");
+  NVTE_CHECK(rows >= 0 && rows % 32 == 0, "rows must be non-negative and divisible by 32");
+  NVTE_CHECK(cols >= 0 && cols % 32 == 0, "cols must be non-negative and divisible by 32");
 
   NVTE_CHECK(input.data.shape.size() == 1, "input must be a 1D tensor");
-  NVTE_CHECK(start_offset + input.data.shape[0] <= static_cast<size_t>(rows) * cols,
+  const size_t total_elems = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+  NVTE_CHECK(start_offset <= total_elems && input.data.shape[0] <= total_elems - start_offset,
              "Invalid start_offset");
 
   NVTE_CHECK(output_rowwise.data.shape.size() == 1, "output_rowwise must be a 1D tensor");
@@ -247,25 +251,25 @@ void mxfp8_scaling_partial_cast(const Tensor input, Tensor output_rowwise, Tenso
   NVTE_CHECK(scale_inv_rowwise.data.shape.size() == 2, "scale_inv_rowwise must be a 2D tensor");
   NVTE_CHECK(scale_inv_rowwise.data.shape[0] % rowwise_row_padding == 0,
              "Wrong padding of scale_inv_rowwise's rows");
-  NVTE_CHECK(scale_inv_rowwise.data.shape[0] >= rows, "Invalid rows");
+  NVTE_CHECK(scale_inv_rowwise.data.shape[0] >= static_cast<size_t>(rows), "Invalid rows");
   NVTE_CHECK(scale_inv_rowwise.data.shape[1] % rowwise_col_padding == 0,
              "Wrong padding of scale_inv_rowwise's cols");
-  NVTE_CHECK(scale_inv_rowwise.data.shape[1] >= cols / 32, "Invalid cols");
+  NVTE_CHECK(scale_inv_rowwise.data.shape[1] >= static_cast<size_t>(cols / 32), "Invalid cols");
   NVTE_CHECK(scale_inv_rowwise.dtype() == DType::kByte, "Wrong dtype of scale_inv_rowwise");
 
   if (with_columnwise) {
     NVTE_CHECK(scale_inv_colwise.data.shape.size() == 2, "scale_inv_colwise must be a 2D tensor");
     NVTE_CHECK(scale_inv_colwise.data.shape[0] % colwise_row_padding == 0,
                "Wrong padding of scale_inv_colwise's rows");
-    NVTE_CHECK(scale_inv_colwise.data.shape[0] >= rows / 32, "Invalid rows");
+    NVTE_CHECK(scale_inv_colwise.data.shape[0] >= static_cast<size_t>(rows / 32), "Invalid rows");
     NVTE_CHECK(scale_inv_colwise.data.shape[1] % colwise_col_padding == 0,
                "Wrong padding of scale_inv_colwise's cols");
-    NVTE_CHECK(scale_inv_colwise.data.shape[1] >= cols, "Invalid cols");
+    NVTE_CHECK(scale_inv_colwise.data.shape[1] >= static_cast<size_t>(cols), "Invalid cols");
     NVTE_CHECK(scale_inv_colwise.dtype() == DType::kByte, "Wrong dtype of scale_inv_colwise");
   }
 
   // Launch only the row tiles that hold the input.
-  int blocks_x = (cols + kColsPerTile - 1) / kColsPerTile;
+  const size_t blocks_x = (static_cast<size_t>(cols) + kColsPerTile - 1) / kColsPerTile;
   const auto [row_begin, row_end] =
       partial_row_tiles(rows, cols, start_offset, input.data.shape[0]);
   if (row_begin == row_end) return;
