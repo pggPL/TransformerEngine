@@ -35,6 +35,7 @@ from transformer_engine.pytorch import (
     is_bf16_available,
 )
 from transformer_engine.common import recipe
+from transformer_engine.pytorch.models import DeepSeekV3Layer
 from transformer_engine.pytorch.cpp_extensions import general_gemm
 from transformer_engine.pytorch.tensor.utils import replace_raw_data
 from transformer_engine.pytorch.module import (
@@ -101,17 +102,14 @@ def nvfp4_vanilla():
 
 
 def nvfp4_row_scaled():
-    nvfp4_recipe = recipe.NVFP4BlockScaling(
-        disable_rht=True,
+    return recipe.NVFP4BlockScaling(
+        disable_rht=False,
         disable_stochastic_rounding=True,
         disable_2d_quantization=True,
         row_scaled_activation=True,
-        backward_override="dequantized",
+        row_scaled_weight=True,
+        backward_override=None,
     )
-    nvfp4_recipe.fp4_quant_fwd_inp = recipe.QParams()
-    nvfp4_recipe.fp4_quant_fwd_weight = recipe.QParams()
-    nvfp4_recipe.fp4_quant_bwd_grad = recipe.QParams()
-    return nvfp4_recipe
 
 
 def nvfp4_4over6():
@@ -285,7 +283,7 @@ def _test_sanity_e2e_gradient_accumulation_fusion(block, dtype, config, fp8_reci
     ), f"grad_added_to_main_grad not set to True for {failed_grad_added_flags}."
 
 
-def _test_sanity_e2e(block, dtype, config, fp8_recipe, skip_wgrad):
+def _test_sanity_e2e(block, dtype, config, fp8_recipe, skip_wgrad, *, check_finite=False):
     te_inp_hidden_states = torch.randn(
         (config.max_seqlen_q, config.batch_size, config.hidden_size),
         dtype=dtype,
@@ -302,6 +300,14 @@ def _test_sanity_e2e(block, dtype, config, fp8_recipe, skip_wgrad):
     loss = te_out.sum()
     loss.backward()
     torch.cuda.synchronize()
+
+    if check_finite:
+        assert torch.isfinite(te_out).all(), "Non-finite output"
+        assert torch.isfinite(te_inp_hidden_states.grad).all(), "Non-finite input gradient"
+        for name, parameter in block.named_parameters():
+            if parameter.requires_grad:
+                assert parameter.grad is not None, name
+                assert torch.isfinite(parameter.grad).all(), name
 
 
 def _test_sanity_e2e_bert(block, dtype, config, fp8_recipe, skip_wgrad):
@@ -472,6 +478,8 @@ def test_sanity_layernorm_linear(
             pytest.skip("Model config does not support FP8")
         if fp8_recipe.nvfp4() and dtype == torch.float16:
             pytest.skip("FP16 output for NVFP4 not supported")
+        if fp8_recipe.nvfp4() and not fp8_recipe.disable_rht and dtype != torch.bfloat16:
+            pytest.skip("NVFP4 RHT requires BF16 input")
 
     sigma = 0.023
     init_method = init_method_normal(sigma)
@@ -514,6 +522,8 @@ def test_sanity_linear(
             pytest.skip("Model config does not support FP8")
         if fp8_recipe.nvfp4() and dtype == torch.float16:
             pytest.skip("FP16 output for NVFP4 not supported")
+        if fp8_recipe.nvfp4() and not fp8_recipe.disable_rht and dtype != torch.bfloat16:
+            pytest.skip("NVFP4 RHT requires BF16 input")
 
     sigma = 0.023
     output_layer_init_method = scaled_init_method_normal(sigma, config.num_layers)
@@ -556,6 +566,8 @@ def test_sanity_linear_with_zero_tokens(
             pytest.skip("Model config does not support FP8")
         if fp8_recipe.nvfp4() and dtype == torch.float16:
             pytest.skip("FP16 output for NVFP4 not supported")
+        if fp8_recipe.nvfp4() and not fp8_recipe.disable_rht and dtype != torch.bfloat16:
+            pytest.skip("NVFP4 RHT requires BF16 input")
 
     use_fp8 = fp8_recipe is not None
     with quantized_model_init(enabled=use_fp8 and fp8_model_params, recipe=fp8_recipe):
@@ -622,7 +634,7 @@ def test_sanity_grouped_linear(
         tokens_per_nonempty_expert = bs * config.max_seqlen_q
         if tokens_per_nonempty_expert % 128 != 0:
             pytest.skip("Single grouped parameters require each nonempty m_split to be 128-aligned")
-        k_alignment = 64
+        k_alignment = 128 if getattr(fp8_recipe, "row_scaled_activation", False) else 64
         if config.hidden_size % k_alignment != 0:
             pytest.skip(f"Single grouped parameters require GEMM K to be {k_alignment}-aligned")
 
@@ -856,6 +868,41 @@ def test_sanity_logical_activation_shapes(kind, shape, noncontiguous, monkeypatc
     assert {"TN", "NN", "NT"}.issubset(seen_gemm_layouts)
     if kind != "linear":
         assert set(seen_norm_stages) == {"fwd", "bwd"}
+
+
+@pytest.mark.parametrize("dtype", param_types)
+@pytest.mark.parametrize("fp8_recipe", fp8_recipes, ids=recipe_id)
+@pytest.mark.parametrize("moe", all_boolean, ids=["moe", "dense"])
+def test_sanity_deepseek_v3_layer(dtype, fp8_recipe, moe):
+    config = model_configs["small"]
+
+    if fp8_recipe is not None:
+        if not is_fp8_supported(config):
+            pytest.skip("Model config does not support FP8")
+        if fp8_recipe.nvfp4() and dtype == torch.float16:
+            pytest.skip("FP16 output for NVFP4 not supported")
+        if fp8_recipe.nvfp4() and moe and dtype != torch.bfloat16:
+            pytest.skip("NVFP4 GroupedLinear requires BF16")
+
+    mlp_kwargs = (
+        dict(num_experts=4, topk=2, moe_ffn_hidden_size=64, shared_expert_ffn_hidden_size=64)
+        if moe
+        else dict(ffn_hidden_size=4 * config.hidden_size)
+    )
+    block = DeepSeekV3Layer(
+        config.hidden_size,
+        config.num_heads,
+        q_lora_rank=64,
+        kv_lora_rank=64,
+        qk_nope_head_dim=32,
+        qk_rope_head_dim=32,
+        v_head_dim=32,
+        params_dtype=dtype,
+        device="cuda",
+        **mlp_kwargs,
+    )
+
+    _test_sanity_e2e(block, dtype, config, fp8_recipe, skip_wgrad=False, check_finite=True)
 
 
 @pytest.mark.parametrize("dtype", param_types)
@@ -1208,9 +1255,8 @@ def _wgrad_fusion_module(module: str, hidden: int, dtype: torch.dtype):
 # it runs on, so its forward pass fails on a second device before any weight gradient.
 @pytest.mark.parametrize("module", ["Linear", "LayerNormLinear", "LayerNormMLP", "ops.Linear"])
 @pytest.mark.parametrize("zero_out_wgrad", all_boolean)
-def test_sanity_dummy_wgrad_device(module, zero_out_wgrad):
-    """The cached dummy weight gradient is on the weight's device when the same module shape
-    runs backward on one GPU and then on another."""
+def test_sanity_fused_wgrad_none_on_multiple_devices(module, zero_out_wgrad):
+    """Fused wgrad writes main_grad and returns None on each device."""
     dtype, hidden, tokens = torch.bfloat16, 128, 64
     for device in (0, 1):
         with torch.cuda.device(device):
@@ -1227,20 +1273,17 @@ def test_sanity_dummy_wgrad_device(module, zero_out_wgrad):
             x = torch.randn(tokens, hidden, dtype=dtype, device="cuda")
             forward(x).backward(torch.randn(tokens, hidden, dtype=dtype, device="cuda"))
             for p in weights:
-                assert p.grad is not None and p.grad.device == p.device
+                assert p.grad is None
+                assert p.grad_added_to_main_grad
+                assert torch.count_nonzero(p.main_grad) > 0
 
 
 @pytest.mark.parametrize(
     "module", ["Linear", "LayerNormLinear", "LayerNormMLP", "GroupedLinear", "ops.Linear"]
 )
 @pytest.mark.parametrize("zero_out_wgrad", all_boolean)
-def test_sanity_zero_tensor_dummy_wgrad(module, zero_out_wgrad):
-    """``zero_tensor_dummy_wgrad`` makes the dummy weight gradient a ZeroTensor.
-
-    The module runs twice before one backward pass, as an LM head shared by the main and MTP
-    heads does, so autograd adds the two dummy weight gradients. ``main_grad`` must not
-    change, and ``zero_out_wgrad`` keeps its zero-filled dummy.
-    """
+def test_fused_wgrad_after_multiple_forwards_returns_none(module, zero_out_wgrad):
+    """Two uses of a weight accumulate in main_grad without a tensor .grad."""
     dtype, hidden, tokens = torch.bfloat16, 128, 64
     torch.manual_seed(seed)
     block, forward = _wgrad_fusion_module(module, hidden, dtype)
@@ -1250,28 +1293,17 @@ def test_sanity_zero_tensor_dummy_wgrad(module, zero_out_wgrad):
     inputs = [torch.randn(tokens, hidden, dtype=dtype, device="cuda") for _ in range(2)]
     grad_outputs = [torch.randn(tokens, hidden, dtype=dtype, device="cuda") for _ in range(2)]
 
-    main_grads = {}
-    for zero_tensor_dummy_wgrad in (False, True):
-        for p in weights:
-            p.main_grad = torch.zeros(p.shape, dtype=torch.float32, device="cuda")
-            p.grad_added_to_main_grad = False
-            p.zero_out_wgrad = zero_out_wgrad
-            p.zero_tensor_dummy_wgrad = zero_tensor_dummy_wgrad
-            p.grad = None
-        outputs = [forward(x) for x in inputs]
-        torch.autograd.backward(outputs, grad_outputs)
-        main_grads[zero_tensor_dummy_wgrad] = [p.main_grad for p in weights]
-        for p in weights:
-            assert p.grad_added_to_main_grad
-            assert p.grad is not None
-            if zero_tensor_dummy_wgrad and not zero_out_wgrad:
-                assert p.grad._is_zerotensor()
-            elif zero_out_wgrad:
-                assert not p.grad._is_zerotensor()
-                assert torch.count_nonzero(p.grad) == 0
-    for reference, main_grad in zip(main_grads[False], main_grads[True]):
-        assert torch.count_nonzero(reference) > 0
-        torch.testing.assert_close(main_grad, reference, rtol=0, atol=0)
+    for p in weights:
+        p.main_grad = torch.zeros(p.shape, dtype=torch.float32, device="cuda")
+        p.grad_added_to_main_grad = False
+        p.zero_out_wgrad = zero_out_wgrad
+        p.grad = None
+    outputs = [forward(x) for x in inputs]
+    torch.autograd.backward(outputs, grad_outputs)
+    for p in weights:
+        assert p.grad_added_to_main_grad
+        assert p.grad is None
+        assert torch.count_nonzero(p.main_grad) > 0
 
 
 def test_model_multiple_cast():

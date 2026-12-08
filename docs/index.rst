@@ -72,6 +72,7 @@ Transformer Engine documentation
    examples/te_jax_integration.rst
    examples/op_fuser/op_fuser.rst
    examples/gemm_profiling/gemm_profiling.rst
+   examples/models/index.rst
 
 .. toctree::
    :hidden:
@@ -81,4 +82,5 @@ Transformer Engine documentation
    debug
    envvars
    examples/attention/attention.ipynb
+   examples/attention/linear_attention.ipynb
    examples/attention/cp_ag_thd_dpa_jax_deep_dive.ipynb
