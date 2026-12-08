@@ -185,3 +185,96 @@ Notes:
   run; reuse one buffer per layer, or let the layer create one per call.
 * Tensor parallelism of the attention is independent: pass ``tp_group`` /
   ``tp_size`` and the MLA up- and output projections are column- / row-sharded.
+
+Example profile
+---------------
+
+Single MoE layer on **1 GB200 NVL4 node** (4 x GB200, SM clock locked to
+1110 MHz, EP=4, 16,384 tokens/rank; hidden 7168, 128 heads, MoE ffn 2048,
+32 experts / 8 local, top-k 8, shared ffn 2048), averaged over 10 timed
+iterations after 10 warm-up iterations.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Precision
+     - ms / iter
+     - Mtok / s
+     - Speedup
+   * - BF16 (fused grouped MLP)
+     - 69.2
+     - 0.95
+     - 1.00x
+   * - FP8 current scaling
+     - 58.6
+     - 1.12
+     - 1.18x
+   * - MXFP8 (fused grouped MLP)
+     - 52.9
+     - 1.24
+     - 1.31x
+   * - NVFP4 (fused grouped MLP)
+     - 48.2
+     - 1.36
+     - 1.44x
+
+Table timings come from runs without the profiler. Each tab below shows a
+single ``nsys`` iteration on rank 0 with forward and backward side-by-side on
+the same time scale; hover any block for its group, kernel name and duration.
+
+.. tabs::
+
+   .. tab:: BF16
+
+      No quantization; the experts run through the BF16 cuDNN fused grouped
+      MLP (**69.2 ms/iter** unprofiled).
+
+      .. raw:: html
+         :file: profile_dsv3_bf16.svg
+
+   .. tab:: FP8 current scaling
+
+      ``te.autocast(recipe=Float8CurrentScaling())``: per-tensor FP8 with an
+      amax reduction before every cast, unfused grouped GEMMs
+      (**58.6 ms/iter** unprofiled).
+
+      .. raw:: html
+         :file: profile_dsv3_fp8_cs.svg
+
+   .. tab:: MXFP8
+
+      ``te.autocast(recipe=MXFP8BlockScaling())`` with the cuDNN fused grouped
+      MLP (**52.9 ms/iter** unprofiled).
+
+      .. raw:: html
+         :file: profile_dsv3_mxfp8.svg
+
+   .. tab:: NVFP4
+
+      ``te.autocast(recipe=NVFP4BlockScaling())`` with the cuDNN fused grouped
+      MLP; inputs and gradients are quantized by the random Hadamard transform
+      kernel (**48.2 ms/iter** unprofiled).
+
+      .. raw:: html
+         :file: profile_dsv3_nvfp4.svg
+
+Reproduce and environment
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* **Setup:** 4-rank ``torchrun`` (EP=4), input ``(4096, 4, 7168)`` BF16
+  (16,384 tokens/rank, 65,536 global tokens), ``DeepSeekV3Layer`` with
+  ``hidden_size=7168``, ``num_attention_heads=128``, ``q_lora_rank=1536``,
+  ``kv_lora_rank=512``, ``qk_nope_head_dim=128``, ``qk_rope_head_dim=64``,
+  ``v_head_dim=128``, ``num_experts=32`` (8 local/rank),
+  ``moe_ffn_hidden_size=2048``, ``shared_expert_ffn_hidden_size=2048``,
+  ``topk=8``, reused ``EpBuffer``, 10 warm-up + 10 timed forward+backward
+  iterations, ``NVTE_CUTEDSL_FUSED_GROUPED_MLP=1`` (0 for FP8 current scaling).
+* **Hardware:** 1 GB200 NVL4 node — 4 x NVIDIA GB200 (Blackwell, SM 10.0)
+  with NVLink, GPUs locked to 1110 MHz
+  (``sudo nvidia-smi -lgc 1110,1110 --mode 1``), Grace CPU (aarch64), one
+  process per GPU.
+* **Software:** Transformer Engine built with ``NVTE_CUDA_ARCHS=100a``,
+  PyTorch 2.15.0a0 (NVIDIA container 26.10), CUDA 13.4,
+  ``nvidia-cudnn-frontend`` 1.33.0 (fused grouped MLP requires >= 1.31),
+  container ``nvidia-cutlass-dsl`` 4.8.0, cuDNN fused attention
+  (FlashAttention not used).
