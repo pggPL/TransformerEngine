@@ -244,3 +244,214 @@ def test_mxfp8_partial_cast_requires_columnwise_scales():
         tex.mxfp8_scaling_partial_cast(
             inp, row, col, scales, scales.flatten()[:0].view(0, 0), 64, 64, 31
         )
+
+
+def test_mxfp8_partial_kernels_large_input_index():
+    rows, cols = 65536, 65536
+    start_offset = 1 << 31
+    inp = torch.full((128,), 42.0, dtype=torch.bfloat16, device="cuda")
+    amax_rowwise = torch.empty((rows, cols // 32), dtype=torch.bfloat16, device="cuda")
+    amax_colwise = torch.empty((rows // 32, cols), dtype=torch.bfloat16, device="cuda")
+
+    tex.mxfp8_scaling_compute_partial_amax(
+        inp, amax_rowwise, amax_colwise, rows, cols, start_offset
+    )
+    expected_row = torch.full((4,), 42.0, dtype=torch.bfloat16, device="cuda")
+    expected_col = torch.full((128,), 42.0, dtype=torch.bfloat16, device="cuda")
+    torch.testing.assert_close(amax_rowwise[32768, :4], expected_row, rtol=0, atol=0)
+    torch.testing.assert_close(amax_colwise[1024, :128], expected_col, rtol=0, atol=0)
+
+    del amax_rowwise, amax_colwise
+    scale_inv_rowwise = torch.full((rows, cols // 32), 127, dtype=torch.uint8, device="cuda")
+    scale_inv_colwise = torch.full((rows // 32, cols), 127, dtype=torch.uint8, device="cuda")
+    out_rowwise = torch.zeros(128, dtype=torch.uint8, device="cuda")
+    out_colwise = torch.zeros(128, dtype=torch.uint8, device="cuda")
+    tex.mxfp8_scaling_partial_cast(
+        inp,
+        out_rowwise,
+        out_colwise,
+        scale_inv_rowwise,
+        scale_inv_colwise,
+        rows,
+        cols,
+        start_offset,
+    )
+    expected_fp8 = inp.to(torch.float8_e4m3fn).view(torch.uint8)
+    torch.testing.assert_close(out_rowwise, expected_fp8, rtol=0, atol=0)
+    torch.testing.assert_close(out_colwise, expected_fp8, rtol=0, atol=0)
+
+
+def test_mxfp8_partial_kernels_large_output_index():
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 6 * 1024**3:
+        pytest.skip("Insufficient GPU memory for >2^31-element amax buffer")
+
+    rows, cols = 1048608, 65536
+    row_idx = 1048576
+    start_offset = row_idx * cols
+    inp = torch.full((128,), 42.0, dtype=torch.bfloat16, device="cuda")
+    amax_rowwise = torch.empty((1048704, 2048), dtype=torch.bfloat16, device="cuda")
+    omitted = torch.empty((0, 0), dtype=torch.bfloat16, device="cuda")
+
+    tex.mxfp8_scaling_compute_partial_amax(inp, amax_rowwise, omitted, rows, cols, start_offset)
+    torch.cuda.synchronize()
+    expected = torch.full((4,), 42.0, dtype=torch.bfloat16, device="cuda")
+    torch.testing.assert_close(amax_rowwise[row_idx, :4], expected, rtol=0, atol=0)
+    torch.testing.assert_close(
+        amax_rowwise[0, :4], torch.zeros(4, dtype=torch.bfloat16, device="cuda"), rtol=0, atol=0
+    )
+
+    del amax_rowwise
+    scale_inv_rowwise = torch.full((1048704, 2048), 127, dtype=torch.uint8, device="cuda")
+    out_rowwise = torch.zeros(128, dtype=torch.uint8, device="cuda")
+    tex.mxfp8_scaling_partial_cast(
+        inp,
+        out_rowwise,
+        out_rowwise[:0],
+        scale_inv_rowwise,
+        torch.empty((0, 0), dtype=torch.uint8, device="cuda"),
+        rows,
+        cols,
+        start_offset,
+    )
+    torch.cuda.synchronize()
+    expected_fp8 = inp.to(torch.float8_e4m3fn).view(torch.uint8)
+    torch.testing.assert_close(out_rowwise, expected_fp8, rtol=0, atol=0)
+
+
+def test_mxfp8_partial_kernels_host_checks():
+    inp = torch.ones(4, dtype=torch.bfloat16, device="cuda")
+    amax_row = torch.zeros((128, 4), dtype=torch.bfloat16, device="cuda")
+    omitted_bf16 = torch.empty((0, 0), dtype=torch.bfloat16, device="cuda")
+    scales = torch.full((128, 4), 127, dtype=torch.uint8, device="cuda")
+    omitted_u8 = torch.empty((0, 0), dtype=torch.uint8, device="cuda")
+    out = torch.empty(4, dtype=torch.uint8, device="cuda")
+
+    for rows, cols, start_offset in [
+        (-32, 64, 0),
+        (64, -32, 0),
+        (64, 64, 64 * 64 - 2),
+        (64, 64, (1 << 64) - 1),
+    ]:
+        with pytest.raises(RuntimeError):
+            tex.mxfp8_scaling_compute_partial_amax(
+                inp, amax_row, omitted_bf16, rows, cols, start_offset
+            )
+        with pytest.raises(RuntimeError):
+            tex.mxfp8_scaling_partial_cast(
+                inp, out, out[:0], scales, omitted_u8, rows, cols, start_offset
+            )
+
+
+def _fp8_block_scaling_amax_ref(inp, h, w, start_offset):
+    full = torch.zeros(h * w, dtype=torch.float32, device=inp.device)
+    full[start_offset : start_offset + inp.numel()].copy_(inp.float().abs())
+    full = full.view(h, w)
+    blocks_y = (h + 127) // 128
+    blocks_x = (w + 127) // 128
+    ref = torch.zeros((blocks_y, blocks_x), dtype=torch.float32, device=inp.device)
+    for ty in range(blocks_y):
+        for tx in range(blocks_x):
+            tile = full[ty * 128 : min((ty + 1) * 128, h), tx * 128 : min((tx + 1) * 128, w)]
+            ref[ty, tx] = tile.max()
+    return ref
+
+
+@pytest.mark.parametrize(
+    "h,w,start_offset,length,layout",
+    [
+        (300, 400, 150, 70000, "row_major"),
+        (300, 400, 150, 70000, "col_major"),
+        (300, 400, 150, 70000, "padded_row_major"),
+        (64, 256, 33, 5000, "unit_h_zero_stride"),
+        (256, 64, 33, 5000, "unit_w_zero_stride"),
+        (64, 64, 17, 1000, "unit_both_zero_stride"),
+    ],
+)
+def test_fp8_block_scaling_partial_amax_layouts(h, w, start_offset, length, layout):
+    torch.cuda.manual_seed(1234)
+    inp = torch.randn(length, dtype=torch.float32, device="cuda")
+    blocks_y = (h + 127) // 128
+    blocks_x = (w + 127) // 128
+
+    if layout == "row_major":
+        amax = torch.full((blocks_y, blocks_x), -1.0, dtype=torch.float32, device="cuda")
+    elif layout == "col_major":
+        amax = torch.full((blocks_x, blocks_y), -1.0, dtype=torch.float32, device="cuda").t()
+    elif layout == "padded_row_major":
+        buf = torch.full((blocks_y, blocks_x + 3), -1.0, dtype=torch.float32, device="cuda")
+        amax = buf[:, :blocks_x]
+    elif layout == "unit_h_zero_stride":
+        buf = torch.full((blocks_x,), -1.0, dtype=torch.float32, device="cuda")
+        amax = buf.as_strided((1, blocks_x), (0, 1))
+    elif layout == "unit_w_zero_stride":
+        buf = torch.full((blocks_y,), -1.0, dtype=torch.float32, device="cuda")
+        amax = buf.as_strided((blocks_y, 1), (1, 0))
+    else:
+        buf = torch.full((1,), -1.0, dtype=torch.float32, device="cuda")
+        amax = buf.as_strided((1, 1), (0, 0))
+
+    tex.fp8_block_scaling_compute_partial_amax(inp, amax, h, w, start_offset, 128)
+    ref = _fp8_block_scaling_amax_ref(inp, h, w, start_offset)
+    torch.testing.assert_close(amax, ref, rtol=0, atol=0)
+
+
+def test_fp8_block_scaling_partial_amax_host_checks():
+    inp = torch.ones(4, dtype=torch.float32, device="cuda")
+    amax = torch.zeros((2, 2), dtype=torch.float32, device="cuda")
+
+    for h, w, start_offset in [
+        (0, 128, 0),
+        (128, 0, 0),
+        (1 << 40, 1 << 40, 0),
+        (128, 128, 128 * 128),
+        (128, 128, 128 * 128 - 2),
+        (128, 128, (1 << 64) - 1),
+    ]:
+        with pytest.raises(RuntimeError):
+            tex.fp8_block_scaling_compute_partial_amax(inp, amax, h, w, start_offset, 128)
+
+    buf = torch.zeros(16, dtype=torch.float32, device="cuda")
+    for h, w, shape, stride in [
+        (256, 128, (2, 1), (0, 0)),
+        (128, 256, (1, 2), (0, 0)),
+        (128, 256, (1, 2), (1, 0)),
+        (256, 256, (2, 2), (0, 1)),
+        (256, 256, (2, 2), (1, 0)),
+        (256, 256, (2, 2), (1, 1)),
+        (256, 384, (2, 3), (2, 1)),
+        (384, 256, (3, 2), (1, 2)),
+    ]:
+        aliased = buf.as_strided(shape, stride)
+        with pytest.raises(RuntimeError, match="amax strides must not alias"):
+            tex.fp8_block_scaling_compute_partial_amax(inp, aliased, h, w, 0, 128)
+
+
+def test_fp8_block_scaling_partial_cast_host_checks_and_broadcast_scale():
+    inp = torch.ones(4, dtype=torch.float32, device="cuda")
+    out = torch.empty(4, dtype=torch.uint8, device="cuda")
+    scale = torch.ones((2, 2), dtype=torch.float32, device="cuda")
+
+    for h, w, start_offset in [
+        (0, 128, 0),
+        (128, 0, 0),
+        (1 << 40, 1 << 40, 0),
+        (128, 128, 128 * 128),
+        (128, 128, 128 * 128 - 2),
+        (128, 128, (1 << 64) - 1),
+    ]:
+        with pytest.raises(RuntimeError):
+            tex.fp8_block_scaling_partial_cast(
+                inp, out, scale, h, w, start_offset, 128, te.DType.kFloat8E4M3
+            )
+
+    full_inp = torch.full((256 * 256,), 3.0, dtype=torch.float32, device="cuda")
+    full_out = torch.empty(256 * 256, dtype=torch.uint8, device="cuda")
+    broadcast_scale = torch.full((1,), 2.0, dtype=torch.float32, device="cuda").as_strided(
+        (2, 2), (0, 0)
+    )
+    tex.fp8_block_scaling_partial_cast(
+        full_inp, full_out, broadcast_scale, 256, 256, 0, 128, te.DType.kFloat8E4M3
+    )
+    expected = (full_inp * 2.0).to(torch.float8_e4m3fn).view(torch.uint8)
+    torch.testing.assert_close(full_out, expected, rtol=0, atol=0)

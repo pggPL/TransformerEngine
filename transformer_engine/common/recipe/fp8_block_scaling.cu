@@ -6,7 +6,7 @@
 
 #include <transformer_engine/recipe.h>
 
-#include <cassert>
+#include <limits>
 
 #include "../common.h"
 #include "../utils.cuh"
@@ -29,8 +29,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   constexpr int kNumWarps = kThreadsPerBlock / kThreadsPerWarp;
   constexpr int kLoopsPerCol = kTileDim / kNumWarps;
 
-  const int tile_col = blockIdx.x;
-  const int tile_row = blockIdx.y;
+  const size_t tile_col = blockIdx.x;
+  const size_t tile_row = blockIdx.y;
   const size_t end_offset = start_offset + len;
   const IType *input_minus_offset = input - start_offset;
 
@@ -92,8 +92,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
 
   __shared__ OType smem[kTileDim][kTileDim + kNumOutputElemsPerBank];
 
-  const int tile_w = blockIdx.x;
-  const int tile_h = blockIdx.y;
+  const size_t tile_w = blockIdx.x;
+  const size_t tile_h = blockIdx.y;
   const size_t end_offset = start_offset + len;
   const IType *input_minus_offset = input - start_offset;
   OType *output_minus_offset = output - start_offset;
@@ -106,9 +106,9 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
     for (int j = 0; j < kLoopsPerRow; ++j) {
       const int h_in_smem = threadIdx.x / kThreadsPerWarp * kRowsPerWarp + i;
       const int w_in_smem = threadIdx.x % kThreadsPerWarp + kThreadsPerWarp * j;
-      const int h_in_input = tile_h * kTileDim + h_in_smem;
-      const int w_in_input = tile_w * kTileDim + w_in_smem;
-      const size_t idx_in_input = static_cast<size_t>(h_in_input) * w + w_in_input;
+      const size_t h_in_input = tile_h * kTileDim + h_in_smem;
+      const size_t w_in_input = tile_w * kTileDim + w_in_smem;
+      const size_t idx_in_input = h_in_input * w + w_in_input;
       if (h_in_input < h && w_in_input < w && idx_in_input >= start_offset &&
           idx_in_input < end_offset) {
         float inp = static_cast<float>(input_minus_offset[idx_in_input]) * scale;
@@ -143,15 +143,15 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
     for (int j = 0; j < kNumOutputElemsPerBank; ++j) {
       vec_output.data.elt[j] = smem[row_in_smem][col_in_smem + j];
     }
-    const int row_in_output = tile_h * kTileDim + row_in_smem;
-    const int col_in_output = tile_w * kTileDim + col_in_smem;
-    const size_t idx_in_output = static_cast<size_t>(row_in_output) * w + col_in_output;
+    const size_t row_in_output = tile_h * kTileDim + row_in_smem;
+    const size_t col_in_output = tile_w * kTileDim + col_in_smem;
+    const size_t idx_in_output = row_in_output * w + col_in_output;
     if (row_in_output < h) {
       if constexpr (kWidthAligned) {
         vec_output.store_to(output_minus_offset + idx_in_output);
       } else {
         int num = min(static_cast<size_t>(kNumOutputElemsPerBank),
-                      static_cast<size_t>(col_in_output < w ? w - col_in_output : 0));
+                      col_in_output < w ? w - col_in_output : static_cast<size_t>(0));
         vec_output.store_to_elts(output_minus_offset, idx_in_output, num);
       }
     }
@@ -166,14 +166,25 @@ void fp8_block_scaling_compute_partial_amax(const Tensor inp, Tensor amax, size_
 
   size_t len = inp.numel();
 
-  assert(h > 0 && w > 0);
-  assert(start_offset < h * w);
-  assert(start_offset + len <= h * w);
+  NVTE_CHECK(h > 0 && w > 0, "h and w must be positive");
+  NVTE_CHECK(h <= std::numeric_limits<size_t>::max() / w, "h * w overflows size_t");
+  const size_t total_elems = h * w;
+  NVTE_CHECK(start_offset < total_elems, "start_offset must be less than h * w");
+  NVTE_CHECK(len <= total_elems - start_offset, "start_offset + len must be <= h * w");
 
-  size_t blocks_x = (w + kTileDim - 1) / kTileDim;
-  size_t blocks_y = (h + kTileDim - 1) / kTileDim;
-  assert(blocks_x <= std::numeric_limits<unsigned int>::max());
-  assert(blocks_y <= std::numeric_limits<unsigned int>::max());
+  size_t blocks_x = (w - 1) / kTileDim + 1;
+  size_t blocks_y = (h - 1) / kTileDim + 1;
+  NVTE_CHECK(blocks_x <= std::numeric_limits<unsigned int>::max(),
+             "blocks_x exceeds unsigned int max");
+  NVTE_CHECK(blocks_y <= std::numeric_limits<unsigned int>::max(),
+             "blocks_y exceeds unsigned int max");
+  const bool valid_row_major =
+      (blocks_x <= 1 || amax_stride_w >= 1) &&
+      (blocks_y <= 1 || (amax_stride_h >= 1 && amax_stride_w <= amax_stride_h / blocks_x));
+  const bool valid_col_major =
+      (blocks_y <= 1 || amax_stride_h >= 1) &&
+      (blocks_x <= 1 || (amax_stride_w >= 1 && amax_stride_h <= amax_stride_w / blocks_y));
+  NVTE_CHECK(valid_row_major || valid_col_major, "amax strides must not alias across tiles");
   dim3 grid(blocks_x, blocks_y);
 
   TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
@@ -194,14 +205,18 @@ void fp8_block_scaling_partial_cast(const Tensor inp, Tensor out, const Tensor s
 
   size_t len = inp.numel();
 
-  assert(h > 0 && w > 0);
-  assert(start_offset < h * w);
-  assert(start_offset + len <= h * w);
+  NVTE_CHECK(h > 0 && w > 0, "h and w must be positive");
+  NVTE_CHECK(h <= std::numeric_limits<size_t>::max() / w, "h * w overflows size_t");
+  const size_t total_elems = h * w;
+  NVTE_CHECK(start_offset < total_elems, "start_offset must be less than h * w");
+  NVTE_CHECK(len <= total_elems - start_offset, "start_offset + len must be <= h * w");
 
-  size_t blocks_x = (w + kTileDim - 1) / kTileDim;
-  size_t blocks_y = (h + kTileDim - 1) / kTileDim;
-  assert(blocks_x <= std::numeric_limits<unsigned int>::max());
-  assert(blocks_y <= std::numeric_limits<unsigned int>::max());
+  size_t blocks_x = (w - 1) / kTileDim + 1;
+  size_t blocks_y = (h - 1) / kTileDim + 1;
+  NVTE_CHECK(blocks_x <= std::numeric_limits<unsigned int>::max(),
+             "blocks_x exceeds unsigned int max");
+  NVTE_CHECK(blocks_y <= std::numeric_limits<unsigned int>::max(),
+             "blocks_y exceeds unsigned int max");
   dim3 grid(blocks_x, blocks_y);
 
   TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
