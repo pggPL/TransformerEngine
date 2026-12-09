@@ -39,18 +39,18 @@ std::pair<int, int> partial_row_tiles(int rows, int cols, size_t start_offset, s
 template <typename IType, bool kWithColumnwise>
 __global__ void __launch_bounds__(kThreadsPerBlock)
     mxfp8_scaling_compute_partial_amax_kernel(const IType *input, IType *amax_rowwise,
-                                              IType *amax_colwise, int amax_rowwise_stride,
-                                              int amax_colwise_stride, int rows, int cols,
-                                              int row_offset, size_t start_offset, size_t len) {
+                                              IType *amax_colwise, size_t amax_rowwise_stride,
+                                              size_t amax_colwise_stride, size_t rows, size_t cols,
+                                              size_t row_offset, size_t start_offset, size_t len) {
   __shared__ float smem_amax_rowwise[kRowsPerTile][kColsPerTile / 32];
 
   size_t end_offset = start_offset + len;
   const IType *input_minus_offset = input - start_offset;
   int warp_idx = threadIdx.x / 32;
   int lane_idx = threadIdx.x % 32;
-  int tile_row = row_offset / kRowsPerTile + blockIdx.y;
-  int c = blockIdx.x * kColsPerTile + threadIdx.x;
-  int r = tile_row * kRowsPerTile;
+  size_t tile_row = row_offset / kRowsPerTile + blockIdx.y;
+  size_t c = static_cast<size_t>(blockIdx.x) * kColsPerTile + threadIdx.x;
+  size_t r = tile_row * kRowsPerTile;
 
   float col_amax = 0.0f;
 #pragma unroll
@@ -86,7 +86,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   int r_ = threadIdx.x / (kColsPerTile / 32);  // rows in shared memory
   int c_ = threadIdx.x % (kColsPerTile / 32);  // cols in shared memory
   r = tile_row * kRowsPerTile + r_;
-  c = blockIdx.x * kColsPerTile / 32 + c_;
+  c = static_cast<size_t>(blockIdx.x) * (kColsPerTile / 32) + c_;
   amax_rowwise[r * amax_rowwise_stride + c] = static_cast<IType>(smem_amax_rowwise[r_][c_]);
 }
 
@@ -94,19 +94,20 @@ template <typename IType, typename OType, bool kWithColumnwise>
 __global__ void __launch_bounds__(kThreadsPerBlock)
     mxfp8_scaling_partial_cast_kernel(const IType *input, OType *output_rowwise,
                                       OType *output_colwise, const e8m0_t *scale_inv_rowwise,
-                                      const e8m0_t *scale_inv_colwise, int scale_inv_rowwise_stride,
-                                      int scale_inv_colwise_stride, int rows, int cols,
-                                      int row_offset, size_t start_offset, size_t len) {
+                                      const e8m0_t *scale_inv_colwise,
+                                      size_t scale_inv_rowwise_stride,
+                                      size_t scale_inv_colwise_stride, size_t rows, size_t cols,
+                                      size_t row_offset, size_t start_offset, size_t len) {
   __shared__ float smem_scales_rowwise[kRowsPerTile][kColsPerTile / 32];
   __shared__ float smem_scales_colwise[kColsPerTile];
-  int tile_row = row_offset / kRowsPerTile + blockIdx.y;
+  size_t tile_row = row_offset / kRowsPerTile + blockIdx.y;
 
   // Load scales_rowwise
   {
     int r_ = threadIdx.x / (kColsPerTile / 32);  // rows in shared memory
     int c_ = threadIdx.x % (kColsPerTile / 32);  // cols in shared memory
-    int r = tile_row * kRowsPerTile + r_;
-    int c = blockIdx.x * kColsPerTile / 32 + c_;
+    size_t r = tile_row * kRowsPerTile + r_;
+    size_t c = static_cast<size_t>(blockIdx.x) * (kColsPerTile / 32) + c_;
     size_t idx = r * scale_inv_rowwise_stride + c;
     smem_scales_rowwise[r_][c_] = ptx::exp2f_rcp<float>(scale_inv_rowwise[idx]);
   }
@@ -114,8 +115,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   // Load scales_colwise
   if constexpr (kWithColumnwise) {
     int c_ = threadIdx.x;
-    int r = tile_row;
-    int c = blockIdx.x * kColsPerTile + c_;
+    size_t r = tile_row;
+    size_t c = static_cast<size_t>(blockIdx.x) * kColsPerTile + c_;
     size_t idx = r * scale_inv_colwise_stride + c;
     smem_scales_colwise[c_] = ptx::exp2f_rcp<float>(scale_inv_colwise[idx]);
   }
@@ -128,8 +129,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   OType *output_colwise_minus_offset = kWithColumnwise ? output_colwise - start_offset : nullptr;
   int warp_idx = threadIdx.x / 32;
   // int lane_idx = threadIdx.x % 32;
-  int c = blockIdx.x * kColsPerTile + threadIdx.x;
-  int r = tile_row * kRowsPerTile;
+  size_t c = static_cast<size_t>(blockIdx.x) * kColsPerTile + threadIdx.x;
+  size_t r = tile_row * kRowsPerTile;
 
 #pragma unroll
   for (int i = 0; i < kRowsPerTile; i++) {
