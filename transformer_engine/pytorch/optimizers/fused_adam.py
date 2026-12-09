@@ -679,6 +679,7 @@ class FusedAdam(torch.optim.Optimizer):
             v_of_f16_model = []
             v_of_f32_model = []
             p_fp8_model = []
+            fp8_model_params = []
             p_f16_model = []
             p_f32_model = []
             # fp8 meta
@@ -760,6 +761,7 @@ class FusedAdam(torch.optim.Optimizer):
                 ):
                     out_dtype = local_p._fp8_dtype
                     p_fp8_model.append(local_p._data.data)
+                    fp8_model_params.append(local_p)
                     scale, amax, scale_inv = get_fp8_meta(local_p)
                     scales.append(scale)
                     amaxes.append(amax)
@@ -949,6 +951,8 @@ class FusedAdam(torch.optim.Optimizer):
                         scale_invs,
                     ]
                     apply_multi_tensor_adam(self.multi_tensor_adam_fp8, tensor_lists, out_dtype)
+                    for fp8_param in fp8_model_params:
+                        fp8_param._reset_caches()
                 if len(p_f32_model) > 0:
                     tensor_lists = [
                         g_of_f32_model,

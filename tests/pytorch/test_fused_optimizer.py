@@ -1031,6 +1031,30 @@ class TestFusedAdam(TestFusedOptimizer):
                 ref_params, model_params_to_fp32, rtol=1e-2, atol=1e-2, equal_nan=True
             )
 
+    @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+    def test_fp8_model_weight_transpose_after_step(self):
+        recipe = DelayedScaling()
+        with quantized_model_init(enabled=True, recipe=recipe):
+            model = te.Linear(256, 256, bias=False, params_dtype=torch.bfloat16).cuda()
+        weight = model.weight
+        optim = te.optimizers.FusedAdam(model.parameters(), lr=0.1, master_weights=True)
+
+        for _ in range(3):
+            x = torch.randn(32, 256, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+            dy = torch.randn(32, 256, dtype=torch.bfloat16, device="cuda")
+            with te.autocast(enabled=True, recipe=recipe):
+                y = model(x)
+            y.backward(dy)
+
+            if weight._transpose is not None and not weight._transpose_invalid:
+                torch.testing.assert_close(weight._transpose, weight._data.t())
+            ref_dgrad = dy.float() @ weight.dequantize().float()
+            rel_err = (x.grad.float() - ref_dgrad).norm() / ref_dgrad.norm()
+            assert rel_err < 0.1, f"dgrad relative error {rel_err.item()}"
+
+            optim.step()
+            optim.zero_grad()
+
 
 class TestFusedAdamMXFP8(TestFusedOptimizer):
     """FusedAdam with MXFP8BlockScaling quantized primary weights (single GPU, no FSDP)."""
