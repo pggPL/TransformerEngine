@@ -101,6 +101,7 @@ class FusedMLAQUpProjRopeQuant:
 
         from cuda.bindings import driver as cuda
 
+        assert b == 1, f"FusedMLAQUpProjRopeQuant supports b == 1 only, got b={b}."
         stream = cuda.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
         wrapper = cls._kernel()
 
@@ -288,6 +289,12 @@ class FusedMLAQUpProjFunction(torch.autograd.Function):
                 "FusedMLAQUpProjFunction does not support tensor parallelism (TP>1): "
                 "the backward dgrad is reduce-scattered over TP ranks but the caller "
                 "passes a pre-gathered full-sequence input. Use TP=1 or the unfused path."
+            )
+        if b != 1:
+            raise RuntimeError(
+                f"FusedMLAQUpProjFunction supports micro-batch size 1 only, got b={b}: "
+                "the kernel's columnwise MXFP8 blocks span flattened tokens, which mixes "
+                "batches. Use the unfused path for b > 1."
             )
         if normalization != "RMSNorm":
             raise RuntimeError(

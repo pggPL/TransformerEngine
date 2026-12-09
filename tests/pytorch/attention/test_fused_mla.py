@@ -204,6 +204,47 @@ def test_fused_mla_q_uproj(tokens: int, fp8_weight: bool) -> None:
 
 
 @pytest.mark.skipif(not fused_supported, reason=reason_not_supported)
+def test_fused_mla_q_uproj_rejects_batch() -> None:
+    """b > 1 is rejected: the kernel's columnwise blocks would mix batches."""
+    s, b = 128, 2
+    device = torch.device("cuda")
+    x = torch.randn(s, b, Q_LORA_RANK, dtype=torch.bfloat16, device=device)
+    gamma = torch.ones(Q_LORA_RANK, dtype=torch.bfloat16, device=device)
+    w = torch.randn(PROJ_DIM, Q_LORA_RANK, dtype=torch.bfloat16, device=device)
+    cos, sin = _build_rope_tables(s, device)
+    with pytest.raises(RuntimeError, match="micro-batch size 1"):
+        FusedMLAQUpProjFunction.apply(
+            x,
+            gamma,
+            w,
+            cos[:, None, None, :],
+            sin[:, None, None, :],
+            None,
+            False,
+            NUM_HEADS,
+            HEAD_DIM,
+            HEAD_DIM_NOPE,
+            HEAD_DIM_ROPE,
+            s,
+            b,
+            None,
+            False,
+            1.0e-6,
+            "RMSNorm",
+            False,
+        )
+    with pytest.raises(AssertionError, match="b == 1"):
+        FusedMLAQUpProjRopeQuant.run(
+            x.view(s * b, -1),
+            w,
+            cos.repeat_interleave(b, dim=0),
+            sin.repeat_interleave(b, dim=0),
+            s,
+            b,
+        )
+
+
+@pytest.mark.skipif(not fused_supported, reason=reason_not_supported)
 def test_fused_mla_q_uproj_autograd() -> None:
     """The real autograd path must produce correct input and weight gradients.
 
