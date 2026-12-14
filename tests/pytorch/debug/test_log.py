@@ -565,11 +565,6 @@ def test_dynamic_range_ignores_buffers_without_nonzero_elements():
     An all-zero buffer (e.g. a microbatch whose gradient is zero because all of its tokens
     are masked out of the loss) used to log a dynamic range of inf for the whole step.
     """
-    from transformer_engine.debug.features.utils.stats_computation import (
-        DEPENDENCIES,
-        STATS,
-        stats_to_num,
-    )
 
     def combine(chunks):
         buffers = torch.zeros(len(chunks), len(stats_to_num))
