@@ -28,27 +28,32 @@ class BlockwiseDynamicRangeStat(
 
 @torch.compile
 def _compute_dynamic_range_top(tensor):
-    """Computes the log2 of the amax of the tensor"""
-    tensor_abs = tensor.abs()
-    tensor_abs = tensor_abs[tensor_abs != 0]
-    if tensor_abs.numel() == 0:
-        return torch.inf
-    amax = tensor_abs.max().float()
-    if not amax.all():
-        amax = torch.tensor(1, device=tensor.device).to(torch.float)
+    """Computes the log2 of the amax of the tensor.
+
+    Returns -inf if the tensor has no nonzero element, so that taking the max over
+    buffers (microbatches or ranks) ignores such a buffer.
+    """
+    amax = tensor.abs().max().float()
     return torch.log2(amax)
 
 
 @torch.compile
 def _compute_dynamic_range_bottom(tensor):
-    """Computes the log2 of the amin of the tensor"""
-    tensor_abs = tensor.abs()
-    tensor_abs = tensor_abs[tensor_abs != 0]
-    if tensor_abs.any():
-        amin = tensor_abs.min().float()
-    else:
-        amin = torch.tensor(1, device=tensor.device).to(torch.float)
+    """Computes the log2 of the smallest nonzero absolute value of the tensor.
+
+    Returns inf if the tensor has no nonzero element, so that taking the min over
+    buffers (microbatches or ranks) ignores such a buffer.
+    """
+    tensor_abs = tensor.abs().float()
+    amin = tensor_abs.masked_fill(tensor_abs == 0, float("inf")).min()
     return torch.log2(amin)
+
+
+def _combine_dynamic_range(top, bottom):
+    """Computes log2(amax) - log2(nonzero_amin), or 0 if there is no nonzero element."""
+    top = torch.as_tensor(top)
+    bottom = torch.as_tensor(bottom, device=top.device)
+    return torch.where(torch.isneginf(top), torch.zeros_like(top), top - bottom)
 
 
 def compute_max_blockwise_dynamic_range(tensor, stat_config):
@@ -122,11 +127,20 @@ def compute_max_blockwise_dynamic_range(tensor, stat_config):
 
 @torch.compile
 def compute_variance(variances, numels, sums):
-    """Welford algorithm is used for numerically stable distributed variance computation."""
-    mean = torch.sum(sums) / torch.sum(numels)
+    """Combine per-buffer variances into the variance of all their elements.
+
+    Each buffer holds the unbiased variance (``torch.var``), element count and sum of the
+    elements it saw, e.g. one microbatch or one rank. The sum of squared deviations of the
+    union is the within-buffer part ``(n_i - 1) * var_i`` plus the between-buffer part
+    ``n_i * (mean_i - mean) ** 2``, so the result matches ``torch.var`` of all elements.
+    """
+    total_numel = torch.sum(numels)
+    mean = torch.sum(sums) / total_numel
     means = sums / numels
-    var = torch.sum(numels * (variances - torch.pow((means - mean), 2))) / torch.sum(numels)
-    return var
+    # torch.var of a single element is NaN; such a buffer only contributes its mean.
+    within = torch.where(numels > 1, (numels - 1) * variances, torch.zeros_like(variances))
+    between = numels * torch.pow(means - mean, 2)
+    return (torch.sum(within) + torch.sum(between)) / (total_numel - 1)
 
 
 @torch.compile
@@ -252,9 +266,12 @@ STATS = {
         ),
     ),
     "dynamic_range": (
-        lambda x, aux_dict: _compute_dynamic_range_top(x) - _compute_dynamic_range_bottom(x),
-        lambda buffers: max(_get(buffers, "dynamic_range_top"))
-        - min(_get(buffers, "dynamic_range_bottom")),
+        lambda x, aux_dict: _combine_dynamic_range(
+            _compute_dynamic_range_top(x), _compute_dynamic_range_bottom(x)
+        ),
+        lambda buffers: _combine_dynamic_range(
+            max(_get(buffers, "dynamic_range_top")), min(_get(buffers, "dynamic_range_bottom"))
+        ),
     ),
     "fp8_delayed_scaling_overflows_num": (
         lambda x, aux_dict: compute_fp8_delayed_scaling_overflows_num(

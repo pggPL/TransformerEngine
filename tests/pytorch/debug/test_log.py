@@ -23,8 +23,12 @@ from transformer_engine.debug.pytorch.debug_state import TEDebugState
 from transformer_engine.debug.features.utils.stats_computation import (
     compute_max_blockwise_dynamic_range,
     BlockwiseDynamicRangeStat,
+    DEPENDENCIES,
+    STATS,
+    stats_to_num,
 )
 import math
+import warnings
 
 fp8_available, reason_for_no_fp8 = is_fp8_available(return_reason=True)
 mxfp8_available, reason_for_no_mxfp8 = is_mxfp8_available(return_reason=True)
@@ -555,6 +559,36 @@ def test_log_grouped_gemm(feature_dirs):
     assert "gemm_2" in output, "gemm2 not found in output"
 
 
+def test_dynamic_range_ignores_buffers_without_nonzero_elements():
+    """An all-zero tensor has no dynamic range and must not affect the combined stat.
+
+    An all-zero buffer (e.g. a microbatch whose gradient is zero because all of its tokens
+    are masked out of the loss) used to log a dynamic range of inf for the whole step.
+    """
+
+    def combine(chunks):
+        buffers = torch.zeros(len(chunks), len(stats_to_num))
+        for i, chunk in enumerate(chunks):
+            for name in DEPENDENCIES["dynamic_range"]:
+                buffers[i, stats_to_num[name]] = STATS[name][0](chunk, {})
+        return float(STATS["dynamic_range"][1](buffers))
+
+    compute = lambda x: float(STATS["dynamic_range"][0](x, {}))
+    zeros = torch.zeros(8)
+    large = torch.tensor([2.0, -4.0, 0.0, 8.0])  # all nonzero magnitudes above 1
+    small = torch.tensor([0.25, -0.5, 0.0])  # all nonzero magnitudes below 1
+
+    assert compute(zeros) == 0.0
+    assert compute(large) == pytest.approx(2.0)
+    assert compute(small) == pytest.approx(1.0)
+
+    assert combine([zeros, zeros]) == 0.0
+    assert combine([large, zeros]) == pytest.approx(2.0)
+    assert combine([zeros, large]) == pytest.approx(2.0)
+    assert combine([small, zeros]) == pytest.approx(1.0)
+    assert combine([large, small, zeros]) == pytest.approx(math.log2(8.0 / 0.25))
+
+
 def test_compute_max_blockwise_dynamic_range_direct():
     """Direct unit test for compute_max_blockwise_dynamic_range function.
 
@@ -642,6 +676,43 @@ def test_compute_max_blockwise_dynamic_range_direct():
     )
 
     print("All direct tests for compute_max_blockwise_dynamic_range passed!")
+
+
+@pytest.mark.parametrize("stat", ["variance", "std"])
+def test_variance_and_std_combine_across_buffers(stat):
+    """Combining per-buffer stats (microbatches or ranks) must match the stat of all elements.
+
+    Buffers with different means used to produce a negative variance and a NaN std.
+    """
+    torch.manual_seed(0)
+    chunks = [
+        torch.zeros(4),
+        torch.full((4,), 10.0),
+        torch.randn(1000) + 2.0,
+        torch.randn(37) - 1.0,
+        torch.tensor([3.0]),
+    ]
+    buffers = torch.zeros(len(chunks), len(stats_to_num))
+    with warnings.catch_warnings():
+        # torch.var of the single-element chunk warns about zero degrees of freedom.
+        warnings.simplefilter("ignore")
+        for i, chunk in enumerate(chunks):
+            for name in DEPENDENCIES[stat]:
+                buffers[i, stats_to_num[name]] = STATS[name][0](chunk, {})
+    combined = STATS[stat][1](buffers)
+    all_elements = torch.cat(chunks)
+    expected = torch.var(all_elements) if stat == "variance" else torch.std(all_elements)
+    torch.testing.assert_close(combined, expected, rtol=1e-5, atol=1e-5)
+
+    # Two buffers with equal spread but different means.
+    buffers = torch.zeros(2, len(stats_to_num))
+    for i, chunk in enumerate([torch.zeros(4), torch.full((4,), 10.0)]):
+        for name in DEPENDENCIES[stat]:
+            buffers[i, stats_to_num[name]] = STATS[name][0](chunk, {})
+    expected = torch.tensor(200.0 / 7)
+    if stat == "std":
+        expected = expected.sqrt()
+    torch.testing.assert_close(STATS[stat][1](buffers), expected, rtol=1e-5, atol=1e-5)
 
 
 # DumpTensors tests
