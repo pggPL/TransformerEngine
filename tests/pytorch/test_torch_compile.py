@@ -2040,6 +2040,59 @@ def test_linear_compile_frozen_weight_bias_grad():
     torch.testing.assert_close(layer.bias.grad, dy.sum(0))
 
 
+@pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+def test_linear_fake_reduce_scatter_output(monkeypatch):
+    """NCCL reduce-scatter allocates a plain output even for a quantized GEMM."""
+    from transformer_engine.pytorch.dynamo.custom_op import _parse_arg_type, _spec_view
+
+    layer = _make_module("Linear", bias=False)
+    real = linear_module._linear_forward_impl
+    checked = []
+
+    def check(args):
+        args = dataclasses.replace(
+            args, tp_size=2, parallel_mode="row", sequence_parallel=True, tensor_parallel=True
+        )
+        result = real(args)
+        specs = _spec_view(args, _parse_arg_type(type(args)).tensor_field_names())
+        out = linear_module._linear_forward_fake(specs)[0]
+        assert out.shape == result[0].shape == (16, 32)
+        assert out.is_quantized == to_tensor_spec(result[0]).is_quantized
+        checked.append(True)
+        return result
+
+    monkeypatch.setattr(linear_module, "_linear_forward_impl", check)
+    monkeypatch.setattr(
+        "transformer_engine.pytorch.distributed.get_distributed_world_size", lambda _: 2
+    )
+    monkeypatch.setattr(torch.distributed, "reduce_scatter_tensor", lambda *args, **kw: None)
+    x = torch.randn(32, 64, dtype=torch.bfloat16, device="cuda")
+    with torch.no_grad(), te.autocast(recipe=recipe.Float8CurrentScaling()):
+        layer(x, fp8_output=True)
+    assert checked == [True]
+
+
+@pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+def test_linear_compile_autocast_fp8_cache():
+    """Rebuilding an FP8 cache from its spec must preserve its logical dtype."""
+    layer = _make_module("Linear", dtype=torch.float32, bias=False)
+    fp8_recipe = recipe.Float8CurrentScaling()
+
+    def run(x, first):
+        with torch.autocast("cuda", dtype=torch.bfloat16), te.autocast(recipe=fp8_recipe):
+            return layer(x, is_first_microbatch=first)
+
+    compiled = torch.compile(run, backend="eager", fullgraph=True)
+    for first in (True, False):
+        x = torch.randn(2, 16, 64, dtype=torch.float32, device="cuda", requires_grad=True)
+        out = compiled(x, first)
+        assert out.dtype == torch.bfloat16
+        assert layer._fp8_workspaces["weight"].dtype == layer.weight.dtype
+        out.sum().backward()
+
+
 _non_2d_cases = [
     pytest.param((64,), None, id="rank1-bf16"),
     pytest.param((2, 4, 4, 64), None, id="rank4-bf16"),

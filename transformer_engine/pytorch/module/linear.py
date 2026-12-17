@@ -876,7 +876,7 @@ def _linear_forward_fake(
             else:
                 weightmat = TensorSpec(
                     shape=tuple(weight.shape),
-                    dtype=activation_dtype,
+                    dtype=weight.dtype,
                     quantizer=weight_quantizer,
                     device=weight.device,
                 )
@@ -896,8 +896,15 @@ def _linear_forward_fake(
         output_quantizer.set_usage(rowwise=True, columnwise=False)
 
     # ------------------------------------------------------
-    # Output tensor: y = x @ w^T (quantized iff an output quantizer is set).
+    # NCCL reduce-scatter replaces the GEMM result with a plain tensor.
     # ------------------------------------------------------
+    if (
+        args.parallel_mode == "row"
+        and args.sequence_parallel
+        and args.tp_size > 1
+        and not args.ub_overlap_rs_fprop
+    ):
+        output_quantizer = None
     inp_leading = inp.shape[0] if len(inp.shape) > 1 else 1
     out_leading = _out_leading_from_inp(inp_leading, args)
     out = TensorSpec(
@@ -929,7 +936,7 @@ def _linear_forward_fake(
             elif inputmat_is_storage:
                 saved_inputmat = TensorSpec(
                     shape=tuple(inp.shape),
-                    dtype=activation_dtype,
+                    dtype=inp.dtype,
                     quantizer=input_quantizer,
                     device=inp.device,
                 )
@@ -1373,6 +1380,8 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
                 elif bwd_args.weight_quantizer is not None:
                     bwd_args.weight_quantizer.set_usage(rowwise=True, columnwise=True)
                     weight_fp8 = bwd_args.weight_quantizer(saved_weight)
+                elif bwd_args.is_fsdp2 and not bwd_args.fp8:
+                    weight_fp8 = cast_if_needed(saved_weight, bwd_args.activation_dtype)
             elif (
                 is_dist_weight
                 and bwd_args.fp8

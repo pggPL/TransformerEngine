@@ -1880,6 +1880,17 @@ def test_linear_accuracy_delay_wgrad_compute(dtype, bs, model, bias, fuse_wgrad_
         torch.testing.assert_close(o, o_ref, rtol=0, atol=0)
 
 
+def test_linear_fsdp2_autocast_dgrad():
+    layer = Linear(64, 32, device="cuda", bias=False, params_dtype=torch.float32)
+    layer._is_fsdp2 = True  # Simulate the save policy with a materialized weight.
+    x = torch.randn(16, 64, device="cuda", dtype=torch.float32, requires_grad=True)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        y = layer(x)
+    dy = torch.randn_like(y)
+    y.backward(dy)
+    torch.testing.assert_close(x.grad, (dy @ layer.weight.detach().bfloat16()).float())
+
+
 @pytest.mark.parametrize("input_grad", [False, True])
 @pytest.mark.parametrize("delay", [False, True])
 def test_linear_frozen_weight_bias_grad(input_grad, delay):
