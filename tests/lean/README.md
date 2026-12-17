@@ -37,8 +37,12 @@ the checkout. Run it in an isolated environment without credentials.
 
 ## Values from the Python implementation
 
-[values.py](values.py) runs the checkout's `_linear_forward_impl`,
-`_linear_setup_ctx`, `_linear_backward_impl` and, when selected, `backward_dw`.
+[public_linear.py](public_linear.py) calls the checkout's public
+`Linear.forward` with preconfigured module state. It runs the weight, bias
+and quantizer helpers, checks the constructed `LinearFwdArgs` and follows
+the compile guards and eager fallback. The eager route uses `_Linear`.
+The compiled op is modeled by its Python implementation and context setup.
+[values.py](values.py) runs backward and, when selected, `backward_dw`.
 The actual GEMM wrapper passes symbolic tensors to `tex.generic_gemm`.
 Their expressions record the operands, bias, extra input gradient and
 in-place writes. The extractor merges branches into `ExtractedValues.lean`.
@@ -48,8 +52,8 @@ changes the generated product to `t.nt 0 a.g` even though its shape is unchanged
 [Values.lean](Values.lean) specifies the expected values independently.
 [ValueProofs.lean](ValueProofs.lean) checks five properties under `TexContracts`.
 
-- `values_correct` checks the output, delivered input, weight and bias gradients,
-  final `main_grad` and the workspace available for the next call.
+- `values_correct` checks the output, optional returned input and bias, delivered
+  gradients, final `main_grad` and the workspace available for the next call.
 - `plain_refines` relates the unquantized result to `Joint.refStep`.
 - `plain_derivative` proves that the delivered gradients give the directional
   derivative of the extracted unquantized forward paired with the incoming
@@ -67,17 +71,61 @@ and empty ordinary gradients. It models one unsplit weight, optional bias,
 a possible gradient from returning the input, and dense or Float8CurrentScaling
 operands on hardware supporting non-TN GEMMs. It varies the gradient requests,
 accumulation, overwrite, delay, microbatch markers, workspace presence, saving
-the original input and both backward overrides. The 15 flags include redundant
-and unreachable assignments. Use `TE_LEAN_CHECK_EXTRACTION=1` to compare the
-generated decisions with all 32,768 assignments.
+the original input, both backward overrides, returning the bias and
+compilation. The 17 flags include redundant and unreachable assignments.
+Use `TE_LEAN_CHECK_EXTRACTION=1` to compare the generated decisions with
+ordinary Python Booleans for all 131,072 assignments.
 
 Quantizers denote arbitrary deterministic functions returning effective real
 matrices. The FP8 result specifies which operands enter each product and
 which gradient is reduced. It makes no claim about differentiating through
-quantization or hardware rounding. The trace starts at `LinearFwdArgs`
-and assumes saved tensors survive the autograd boundary, ordinary returned
-gradients reach trainable parameters once and hooks preserve values.
-The broader metadata profiles below have separate coverage.
+quantization or hardware rounding. Both value extractors assume a prepared
+module, value-preserving entry and exit hooks, and faithful saved tensors.
+They rely on PyTorch to deliver ordinary gradients once, including gradients
+of a bias returned separately or added after communication. They do not run
+Dynamo, the dispatcher, ONNX export, debug mode, CPU offloading, parameter
+splitting or distributed weight wrappers.
+
+## Parallel values and recomputation
+
+[profiles.py](profiles.py) runs the same public entry point on selected
+products of recipe, communication, cache and replay choices. The script
+compares expressions for each field across all runs that share its key.
+A disagreement fails extraction. The 12,434 runs produce 156 field keys
+in `ExtractedParallel.lean`. These products are separate from the 17-flag
+local proof and from the fake versus real metadata checks below.
+
+- The native families are DelayedScaling (eager), Float8CurrentScaling,
+  Float8BlockScaling, MXFP8BlockScaling and NVFP4BlockScaling. CustomRecipe
+  examples use MXFP4, identity and a hybrid with independent row and column
+  quantizers. Custom factories and recipe construction are outside the proof.
+- [collectives.py](collectives.py) models all-gather, all-reduce and
+  reduce-scatter, including Userbuffers and cuBLASMp with and without
+  retained input. It tracks row and column operands separately. The
+  row-scaled NVFP4 path checks the source and axis of each rescaling factor.
+- The weight gradient can be returned or written to `main_grad` on the
+  first and subsequent microbatches. The overlap cases exercise immediate
+  writes. Outside overlap the profiles also cover delayed writes. The fused
+  subset excludes row-scaled NVFP4 and sequence-parallel MXFP4.
+- Replay runs the first forward and a recomputed forward under TE's two
+  checkpoint modes. The comparison assumes identical effective scales and
+  randomness. Manual FSDP runs the Python split and gather wrappers with
+  abstract shards, including two calls sharing a cached weight. FSDP2
+  assumes a materialized parameter and exercises workspace reconstruction.
+
+[Parallel.lean](Parallel.lean) specifies the expected rank-local products
+and communication order. [ParallelProofs.lean](ParallelProofs.lean) proves
+the extracted expressions agree for arbitrary matrices under the GEMM
+contracts. It checks bias placement, cache contents, replay, quantized
+boundaries and the distinct MXFP4 gather and requantization order.
+For unquantized tensor parallelism, `column_tp` and `row_tp` relate the
+results to sums over any number of ranks given all-reduce equations.
+`column_sp` and `row_sp` use gather and reduce-scatter equations and a
+bijection between local and global rows. `stack_shard` and `shard_stack`
+prove both round trips under that bijection.
+The model assumes correct collective values, buffer lifetimes and ordering.
+It does not establish synchronization, numerical accuracy, RNG restoration
+or support for every combination on a given device.
 
 ## Function contracts
 

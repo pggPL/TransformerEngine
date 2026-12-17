@@ -471,7 +471,7 @@ def compress(rows, axes):
     return expr
 
 
-def setup():
+def setup_common():
     if not __debug__:
         raise RuntimeError("The extractor requires Python assertions")
     env = make_env()
@@ -512,6 +512,12 @@ def setup():
         "module/base.py",
         ["fill_userbuffers_buffer_for_all_gather", "get_cublasmp_all_gather_output"],
     )
+    blocks.install(env)
+    return env
+
+
+def setup():
+    env = setup_common()
     env.update(
         gather_along_first_dim=collect,
         reduce_scatter_along_first_dim=lambda x, p, **kw: collect(x, p, scatter=True, **kw),
@@ -519,7 +525,6 @@ def setup():
         general_gemm=gemm,
         sum_bias_grad=lambda g: Tensor((g.shape[-1],), g.dtype),
     )
-    blocks.install(env)
     return env
 
 

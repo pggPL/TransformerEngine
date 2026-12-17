@@ -24,11 +24,12 @@ def batch (c : Flags) (a : Inputs m n k) : Batch m n k :=
     known := c.known, first := c.first, gpuFlag := false }
   let cfg := { (default : Config) with
     w := w, dx := c.dx, bias := c.bias, trainB := c.trainB
-    returnX := c.extra, returnB := false, same := true, fp8 := false, debug := false }
-  ⟨cfg, a.x, a.w, a.b, a.g, a.r, 0⟩
+    returnX := c.extra, returnB := c.returnB, same := true, fp8 := false, debug := false }
+  ⟨cfg, a.x, a.w, a.b, a.g, a.r, a.h⟩
 
 def project (p : Output m n k × Snapshot n k) : Result m n k :=
-  ⟨p.1.y, p.1.dx, p.2.grads.w.grad, p.2.grads.w.main, p.2.grads.b, p.2.cache⟩
+  ⟨p.1.y, p.1.dx, p.2.grads.w.grad, p.2.grads.w.main, p.2.grads.b, p.2.cache,
+   p.1.returnedX, p.1.returnedB⟩
 
 theorem plain_refines (ht : TexContracts t) (c : Flags) (plain : c.fp8 = false)
     (a : Inputs m n k) (old : Mat n k) (q : Quantizers m n k) :
@@ -52,7 +53,8 @@ theorem refresh_then_reuse {l : ℕ} (ht : TexContracts t) (first next : Flags)
   simp [values_correct ht, reference, workspace, chose, same, delta, Flags.quantBwd, Flags.reset]
 
 def extractedLoss (c : Flags) (a : Inputs m n k) (t : Tex n k) (q : Quantizers m n k) :=
-  pair a.g (extracted c a 0 t q).y + pair a.r (if c.extra then a.x else 0)
+  let o := extracted c a 0 t q
+  pair a.g o.y + pair a.r (o.returnedX.getD 0) + ∑ j, a.h j * o.returnedB.getD 0 j
 
 def Result.dot (o : Result m n k) (c : Flags) (u : Mat m k) (v : Mat n k) (z : Vec n) :=
   pair (o.dx.getD 0) u + pair (if c.fuse then o.main else o.dw.getD 0) v +
@@ -71,11 +73,10 @@ theorem plain_derivative (ht : TexContracts t) (c : Flags) (plain : c.fp8 = fals
       ((extracted c a 0 t q).dot c u v z) 0 := by
   have loss_eq (i : Inputs m n k) :
       extractedLoss c i t q =
-        objective ((batch c i).cfg.b false) c.extra i.g i.r 0 i.x i.w i.b := by
-    have h := ref_loss (batch c i)
-    cases e : c.extra <;>
-      simpa [extractedLoss, plain_refines ht c plain, project, refStep, outputLoss,
-        batch, referenceOut, chose, e] using h
+        objective ((batch c i).cfg.b false) c.extra i.g i.r i.h i.x i.w i.b := by
+    unfold extractedLoss
+    rw [plain_refines ht c plain]
+    exact ref_loss (batch c i)
   simp only [loss_eq]
   rw [plain_refines ht c plain]
   change HasDerivAt _ (pairing (batch c a) (refStep (batch c a) (observe initial)).1
