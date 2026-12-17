@@ -23,7 +23,7 @@ from torch.distributed.tensor import DTensor
 import transformer_engine_torch as tex
 
 from transformer_engine.pytorch.device import te_device_type
-from ._common import _ParameterInitMeta, noop_cat, sum_bias_grad
+from ._common import _ParameterInitMeta, sum_bias_grad
 from .._extra_state import (
     extra_state_pickle_advisory,
     is_stateless_recipe,
@@ -1075,6 +1075,19 @@ def quantize_weight(
         quantizer.internal = saved_internal
         return out, out
     return out, None
+
+
+def _accumulate_delayed_grad(params: List[torch.Tensor], grad: torch.Tensor) -> None:
+    """Accumulate on the original parameters, including separately frozen splits."""
+    parts = grad.split([p.shape[0] for p in params], dim=0) if len(params) > 1 else (grad,)
+    for param, part in zip(params, parts):
+        if not param.requires_grad:
+            continue
+        part = part.to(param.dtype)
+        if param.grad is None:
+            param.grad = part
+        else:
+            param.grad.add_(part)
 
 
 class TransformerEngineBaseModule(torch.nn.Module, ABC):
@@ -2147,23 +2160,18 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
         """
         if not self.need_backward_dw():
             return
+        if self.wgrad_store.context.empty() and not any(
+            getattr(self, name).requires_grad for name in self.weight_names
+        ):
+            # Bias gradients may still need the reduction hooks.
+            self._trigger_wgrad_accumulation_and_reduce_hooks()
+            return
         with get_nvtx_range_context(f"_{self.__class__.__name__}_wgrad"):
             (wgrad, bgrad), _ = self.wgrad_store.pop()
             if not self.fuse_wgrad_accumulation:
-                weight_tensor = noop_cat(self._get_weight_tensors())
-                wgrad = wgrad.to(weight_tensor.dtype)
-                # Tied parameters and microbatches contribute to the same gradient.
-                if weight_tensor.grad is None:
-                    weight_tensor.grad = wgrad
-                else:
-                    weight_tensor.grad.add_(wgrad)
+                _accumulate_delayed_grad([getattr(self, name) for name in self.weight_names], wgrad)
             if self.use_bias and bgrad is not None and bgrad.numel() != 0:
-                bias_tensor = noop_cat([getattr(self, name) for name in self.bias_names])
-                bgrad = bgrad.to(bias_tensor.dtype)
-                if bias_tensor.grad is None:
-                    bias_tensor.grad = bgrad
-                else:
-                    bias_tensor.grad.add_(bgrad)
+                _accumulate_delayed_grad([getattr(self, name) for name in self.bias_names], bgrad)
             del wgrad
             del bgrad
             self._trigger_wgrad_accumulation_and_reduce_hooks()
