@@ -6,6 +6,7 @@
 
 import ast
 import itertools
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -356,6 +357,102 @@ def backward_dw(c):
     return dict(failed=False, popped=0 in events, hooked="hook" in events)
 
 
+router = dict(dataclass=dataclass, __name__=__name__)
+fwd_args = e.load(router, "module/linear.py", ["LinearFwdArgs"])["LinearFwdArgs"]
+e.load(router, "module/linear.py", ["forward", "_compile_eager_fallback_reason"], "Linear")
+
+
+def dispatch(c):
+    """Run both real guards, allowing either to reject for an additional reason."""
+    events = []
+
+    def compiled(args):
+        events.append("compiled")
+        return mat(), None
+
+    def eager(*args):
+        events.append("eager")
+        return mat(), None, None
+
+    def early(*args):
+        events.append("early")
+        reason = router["_compile_eager_fallback_reason"](module, *args)
+        return reason or ("unsupported" if c.early else None)
+
+    def late(args):
+        events.append("late")
+        reason = args.compile_unsupported_reason()
+        return reason or ("unsupported" if c.late else None)
+
+    router.update(
+        torch=NS(
+            compiler=NS(is_compiling=lambda: c.compiling),
+            is_grad_enabled=lambda: c.gradOn,
+            _dynamo=NS(graph_break=e.discard),
+        ),
+        FP8GlobalStateManager=NS(fp8_graph_capturing=lambda: False, is_fp8_enabled=lambda: False),
+        is_in_onnx_export_mode=lambda: False,
+        QuantizedTensor=e.Unsupported,
+        QuantizedTensorStorage=e.Unsupported,
+        is_cpu_offload_enabled=lambda: c.offload,
+        is_distributed_weight=lambda _: c.dist,
+        is_value_opaque_quantizer=lambda _: False,
+        is_custom=lambda _: False,
+        _linear_op=compiled if c.registered else None,
+        _linear_eager=eager,
+        check_gemm_dims=e.discard,
+        warn_if_compile_disabled=e.discard,
+        warn_compile_eager_fallback=e.discard,
+        LinearFwdArgs=lambda **kw: NS(compile_unsupported_reason=lambda: late(fwd_args(**kw))),
+    )
+    quantizers = (object() if c.unregistered else None,) + (None,) * 5
+    module = NS(
+        is_debug_iter=lambda: c.debug,
+        _compile_eager_fallback_reason=early,
+        _forward_eager_fallback=lambda *args: eager()[0],
+        prepare_forward=lambda x, **kw: x,
+        end_forward=e.discard,
+        _get_weight_and_bias_tensors=lambda: (NS(requires_grad=True), None),
+        _get_quantizers=lambda *args: quantizers,
+        _get_debug_quantizers=lambda *args: quantizers,
+        no_debug_features_active=lambda _: False,
+        activation_dtype=e.B,
+        wgrad_store=env["WeightGradStore"](c.delay),
+        fuse_wgrad_accumulation=c.fuse,
+        return_input=c.returnX,
+        tp_size=1,
+        parallel_mode=None,
+        tp_group=None,
+        symmetric_ar_type=None,
+        fsdp_group=object() if c.manual else None,
+        ub_name=None,
+        **dict.fromkeys(
+            (
+                "fp8 fp8_calibration save_original_input sequence_parallel is_fsdp2 "
+                "ub_overlap_ag_fprop ub_overlap_rs_fprop ub_overlap_ag_dgrad ub_overlap_rs_dgrad "
+                "ub_bulk_dgrad ub_bulk_wgrad apply_bias gemm_bias_unfused_add "
+                "return_bias"
+            ).split(),
+            False,
+        ),
+    )
+    inp = e.Unsupported() if c.quantized else NS()
+    inp.requires_grad = c.dx
+    router["forward"](module, inp, fp8_output=c.fp8Out)
+    assert events in (
+        ["eager"],
+        ["early", "eager"],
+        ["early", "late", "eager"],
+        ["early", "late", "compiled"],
+    ), events
+    return dict(
+        compiled="compiled" in events,
+        eager="eager" in events,
+        first="early" in events,
+        second="late" in events,
+    )
+
+
 def check_splits():
     cases = 0
     for sizes, tail in itertools.product(((2,), (2, 2), (1, 3, 2)), ((), (16,))):
@@ -535,6 +632,13 @@ if __name__ == "__main__":
         ),
         table("Operand", "override dequant", "saved", dx_case),
         table("DW", "trainable queued", "failed popped hooked", backward_dw),
+        table(
+            "Route",
+            "compiling registered early late delay fuse debug dist returnX unregistered "
+            "gradOn dx fp8Out offload manual quantized",
+            "compiled eager first second",
+            dispatch,
+        ),
         "end LinearState",
     ]
     Path("Decisions.lean").write_text("\n\n".join(parts) + "\n")
