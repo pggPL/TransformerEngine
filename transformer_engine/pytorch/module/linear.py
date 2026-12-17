@@ -105,6 +105,20 @@ from ...debug.pytorch.debug_state import TEDebugState
 __all__ = ["Linear"]
 
 
+def _dgrad_uses_ub_buffer(overlap_rs: bool, bulk_wgrad: bool) -> bool:
+    return bulk_wgrad or (overlap_rs and not using_cublasmp_backend())
+
+
+def _cache_for_recompute(cache_weight: bool, is_grad_enabled: bool) -> bool:
+    # The compiled kernel can run outside the autocast context used for tracing.
+    return (
+        cache_weight
+        and not is_grad_enabled
+        and is_fp8_activation_recompute_enabled()
+        and not in_fp8_activation_recompute_phase()
+    )
+
+
 @dataclass(slots=True)
 class LinearFwdArgs:
     """Single-argument bag for the forward path of :class:`_Linear`."""
@@ -144,6 +158,7 @@ class LinearFwdArgs:
     # --- Weight-workspace caching ---
     is_first_microbatch: Optional[bool]
     cache_weight: bool
+    cache_for_recompute: bool
     skip_fp8_weight_update: Optional[bool]
 
     # --- Tensor / sequence parallelism ---
@@ -203,7 +218,7 @@ class LinearFwdArgs:
             self.grad_input_quantizer is not None
             and self.is_grad_enabled
             and self.input_requires_grad
-            and not (self.ub_overlap_rs_dgrad or self.ub_bulk_wgrad)
+            and not _dgrad_uses_ub_buffer(self.ub_overlap_rs_dgrad, self.ub_bulk_wgrad)
         ):
             # A quantized dgrad can't cross the op boundary: grads are packed
             # one plain Tensor[] slot each (_pack_bwd_result).
@@ -544,17 +559,9 @@ def _linear_forward_impl(
         # No need to set the quantizer states if weight is already quantized
         # for debug mode we create quantizer every iteration, thus we need to set the quantizer states
         if weight_quantizer is not None and (not isinstance(weight, QuantizedTensor) or debug):
-            if is_grad_enabled:
-                columnwise_usage = args.input_requires_grad
-            else:
-                # If recompute is enabled, grads are disabled in the first forward pass
-                # (and intermediate inputs have requires_grad=False).
-                # Make sure cached weights have column-wise usage in this case.
-                columnwise_usage = (
-                    args.cache_weight
-                    and is_fp8_activation_recompute_enabled()
-                    and not in_fp8_activation_recompute_phase()
-                )
+            columnwise_usage = (
+                args.input_requires_grad if is_grad_enabled else args.cache_for_recompute
+            )
             if columnwise_usage and backward_override is not None:
                 columnwise_usage = False
             if columnwise_usage and (is_fsdp2 or is_dist_weight):
@@ -838,17 +845,9 @@ def _linear_forward_fake(
     weightmat_aliases_weight = False
     if fp8_or_debug:
         if weight_quantizer is not None and (not weight.is_quantized or debug):
-            if is_grad_enabled:
-                columnwise_usage = args.input_requires_grad
-            else:
-                # If recompute is enabled, grads are disabled in the first forward pass
-                # (and intermediate inputs have requires_grad=False).
-                # Make sure cached weights have column-wise usage in this case.
-                columnwise_usage = (
-                    args.cache_weight
-                    and is_fp8_activation_recompute_enabled()
-                    and not in_fp8_activation_recompute_phase()
-                )
+            columnwise_usage = (
+                args.input_requires_grad if is_grad_enabled else args.cache_for_recompute
+            )
             if columnwise_usage and args.backward_override is not None:
                 columnwise_usage = False
             if columnwise_usage and args.is_fsdp2:
@@ -896,13 +895,13 @@ def _linear_forward_fake(
         output_quantizer.set_usage(rowwise=True, columnwise=False)
 
     # ------------------------------------------------------
-    # NCCL reduce-scatter replaces the GEMM result with a plain tensor.
+    # Only cuBLASMp returns the GEMM result directly after reduce-scatter.
     # ------------------------------------------------------
     if (
         args.parallel_mode == "row"
         and args.sequence_parallel
         and args.tp_size > 1
-        and not args.ub_overlap_rs_fprop
+        and not (args.ub_overlap_rs_fprop and using_cublasmp_backend())
     ):
         output_quantizer = None
     inp_leading = inp.shape[0] if len(inp.shape) > 1 else 1
@@ -1794,10 +1793,11 @@ def _linear_backward_fake(
         # Input shape rederived from grad_output + SP config (inp_shape is not
         # stored: torch.Size with SymInt cannot cross in OpaqueValueBundle).
         dgrad_leading = _inp_leading_from_out(args.grad_output.shape[0], args)
-        # Under UB reduce-scatter or bulk-wgrad overlap the returned dgrad is a
-        # plain tensor; the quantizer only feeds the comm buffer.
+        # Standard Userbuffers returns a plain communication buffer.
         dgrad_quantizer = (
-            None if (args.ub_overlap_rs_dgrad or args.ub_bulk_wgrad) else args.grad_input_quantizer
+            None
+            if _dgrad_uses_ub_buffer(args.ub_overlap_rs_dgrad, args.ub_bulk_wgrad)
+            else args.grad_input_quantizer
         )
         dgrad = TensorSpec(
             shape=(
@@ -2570,6 +2570,7 @@ class Linear(TransformerEngineBaseModule):
                 # weight-workspace caching
                 is_first_microbatch=is_first_microbatch,
                 cache_weight=cache_name is not None,
+                cache_for_recompute=_cache_for_recompute(cache_name is not None, is_grad_enabled),
                 skip_fp8_weight_update=skip_fp8_weight_update,
                 # tensor / sequence parallelism
                 parallel_mode=self.parallel_mode,
@@ -2739,7 +2740,7 @@ class Linear(TransformerEngineBaseModule):
             fp8
             and fp8_grad
             and needs_dgrad
-            and not (self.ub_overlap_rs_dgrad or self.ub_bulk_wgrad)
+            and not _dgrad_uses_ub_buffer(self.ub_overlap_rs_dgrad, self.ub_bulk_wgrad)
         ):
             return "a quantized input grad (fp8_grad=True)"
         if fp8 and skip_fp8_weight_update is not None:

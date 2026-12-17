@@ -359,6 +359,7 @@ def backward_dw(c):
 
 router = dict(dataclass=dataclass, __name__=__name__)
 fwd_args = e.load(router, "module/linear.py", ["LinearFwdArgs"])["LinearFwdArgs"]
+e.load(router, "module/linear.py", ["_dgrad_uses_ub_buffer", "_cache_for_recompute"])
 e.load(router, "module/linear.py", ["forward", "_compile_eager_fallback_reason"], "Linear")
 
 

@@ -20,12 +20,17 @@ inductive DType where
 
 inductive BufferName where
   | data | transpose | scale_inv
+  | rowwise_data | rowwise_scale_inv | columnwise_data | columnwise_scale_inv
+  | amax_rowwise | amax_columnwise
+
+inductive Format where
+  | current | float8_blockwise | mxfp8 | mxfp4 | nvfp4
 
 inductive RefName where
   | inp | weight | bias | old | fresh
 
 inductive Quantizer where
-  | input | weight | output | gradOutput
+  | input | weight | output | gradOutput | gradInput
 
 structure Layout where
   shape : List Nat
@@ -48,7 +53,7 @@ inductive Slot where
   | absent
   | alias (ref : RefName)
   | plain (layout : Layout) (dtype : DType) (device : Nat)
-  | fp8 (shape : List Nat) (logical : DType) (device : Nat) (role : Quantizer)
+  | quantized (shape : List Nat) (logical : DType) (device : Nat) (format : Format) (role : Quantizer)
       (buffers : List Buffer)
 
 structure Result where

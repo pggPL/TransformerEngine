@@ -66,28 +66,56 @@ checks over abstract tensors. Lean does not translate or prove the decorator.
 [metadata.py](metadata.py) runs the checkout's forward, context setup and
 backward on two independent sets of abstract operands. It checks both
 compile guards on the modeled arguments before running the real path.
-It emits two functions in `ExtractedMeta.lean`. The theorem
-`fake_matches_real` in [Compile.lean](Compile.lean) checks their equality
-for every generated configuration and all symbolic dimensions. Python also
-checks the output's requested grad flag against the input flags.
+It emits separate fake and real functions per profile in `ExtractedMeta.lean`.
+[Compile.lean](Compile.lean) checks equality for each profile's entire
+configuration type and symbolic dimensions. Python also checks the
+output's requested grad flag against the input flags.
 
 The nine slots in [Metadata.lean](Metadata.lean) cover the forward output,
 new workspace, four saved tensors and three backward results. Each slot
-records absence, a named alias or a tensor. FP8 slots include logical dtype,
-quantizer role and ordered inner buffers. Fresh native buffers are assumed
+records absence, a named alias or a tensor. Quantized slots include logical
+dtype, format family, quantizer role and ordered inner buffers. Fresh native buffers are assumed
 dense on the input device. Their strides follow from the shape. Aliases
 refer to the original object. GPU tests compare actual strides.
 
-The 124,416 configurations are the product of `AXES` in `metadata.py`.
-They include plain and Float8CurrentScaling paths, two backward overrides,
-FP16/BF16/FP32 activations, input and weight at activation precision or
-FP32, optional and frozen bias, grad flags, cache and save policies,
-primary FP8 weights, FSDP2 rematerialization and no-grad FP8 output.
-Shapes are vectors or `[s, *mid, k]` with symbolic TP/SP size. One marker
-represents the entire middle list, assumed to pass through unchanged.
-Native GEMM, casts, allocation and collective shapes are contracts.
-Hardware validity, other quantizers, Userbuffers, recomputation and the
-contents of saved tensors are outside this metadata proof.
+The eight products below give 271,776 cases. The axes in `metadata.py`
+are authoritative. Profiles can overlap and include unreachable cases.
+
+| Profile | Cases | Coverage |
+| --- | ---: | --- |
+| Core | 124,416 | Plain and Float8CurrentScaling, mixed precision, TP/SP, backward overrides, caches, primary weights and FSDP2 |
+| Blocks | 93,600 | Block quantizers, backward overrides, gradients, saves, mixed input and weight dtypes, cache and TP/SP |
+| Outputs | 3,240 | No-grad quantized output, including row-parallel reduce-scatter |
+| Overlap | 10,368 | Plain, current scaling and MXFP8 with 12 combinations of all-gather, reduce-scatter and bulk overlap |
+| CublasMp | 6,912 | Fused all-gather and reduce-scatter, including NVFP4, with and without retained gathered input |
+| Replay | 10,200 | Two forwards and a backward with the core and block formats, including a row-only cache |
+| ReplayUB | 13,824 | Both checkpoint modes with Userbuffers |
+| ReplayMp | 9,216 | Both checkpoint modes with cuBLASMp |
+
+[blocks.py](blocks.py) loads the quantizers' Python layout and usage
+methods and reads the storage field order. Separate native allocation
+contracts describe packed data, padded scales and optional amax buffers.
+Float8BlockScaling covers all 1D blocks or a 2D input, weight or gradient.
+MXFP8BlockScaling and NVFP4BlockScaling include their distinct column layouts.
+The model also exercises registered MXFP4 and NVFP4 quantizers usable by
+custom recipes, including single-level NVFP4 scaling. Recipe construction,
+arbitrary user factories and numerical quantizer behavior are assumptions.
+
+Replay uses TE's recomputation contexts. The first forward runs without
+grad tracking in reentrant mode and with tracking in non-reentrant mode.
+Each side passes its own cache to replay unless the compiled call requests
+a refresh (`miss`). A `cold` cache starts empty with `is_first_microbatch=False`.
+The real kernel runs with ambient FP8 disabled to model an autocast scope
+that ended after tracing. Lean checks both calls, unchanged output metadata
+and absence of a new workspace on replay without refresh.
+
+Shapes are vectors or `[s, *mid, k]` with symbolic TP/SP size. The middle
+list passes through unchanged and contributes its product to flattened
+dimensions. Assume legal kernel shapes, including FP4 packing, block
+alignment and divisibility for sharding. The Userbuffers cases run TE's
+Python gather helpers with abstract communicators. Native GEMM, casts,
+buffer allocation and collectives follow shape contracts. These checks do
+not verify inter-rank synchronization, contents, RNG replay or hardware support.
 
 ## Compilation guards
 
@@ -103,7 +131,10 @@ guard to report an additional rejection.
 and excludes the compiled op. Graph breaks are assumed to return normally.
 This covers the routing decision even for guard reasons outside the
 metadata model. It does not prove that every new recipe accepted by the
-guards is represented in `AXES`.
+guards is represented in the metadata profiles. Two separate checks cover
+the DelayedScaling error during compilation on an FP8-capable device and
+the rejection of quantized dgrad with cuBLASMp reduce-scatter. Standard
+Userbuffers returns a plain dgrad in that case.
 
 ## Connection to the implementation
 

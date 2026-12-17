@@ -948,12 +948,10 @@ def _is_weight_workspace_valid(
             and workspace._transpose is None
         ):
             return False
-    elif isinstance(workspace, MXFP8TensorStorage):
-        if quantizer.rowwise_usage and workspace._rowwise_data is None:
-            return False
-        if quantizer.columnwise_usage and workspace._columnwise_data is None:
-            return False
-    elif isinstance(workspace, (NVFP4TensorStorage, MXFP4TensorStorage)):
+    elif isinstance(
+        workspace,
+        (Float8BlockwiseQTensorStorage, MXFP8TensorStorage, NVFP4TensorStorage, MXFP4TensorStorage),
+    ):
         if quantizer.rowwise_usage and workspace._rowwise_data is None:
             return False
         if quantizer.columnwise_usage and workspace._columnwise_data is None:
