@@ -701,6 +701,13 @@ def _linear_forward_impl(
         saved_inputmat = None
         if backward_needs_input:
             saved_inputmat = inputmat
+            if (
+                fsdp_group is not None
+                and inputmat is inp
+                and not isinstance(inp, QuantizedTensorStorage)
+            ):
+                # FSDP replaces .data on the saved tensor. Preserve the caller's input.
+                saved_inputmat = inp.detach()
 
         if cpu_offloading and saved_inputmat is not None:
             mark_activation_offload(saved_inputmat)
@@ -1175,14 +1182,16 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
                 origin_weight_python_object.main_grad = main_grad
 
         # Gather intermediate/activation tensors if needed
-        # NOTE: weight_fp8 = weight when bwd_args.fp8 == False and torch.disttributed.FSDP already
-        #       shards/unshards the base weights so we don't do it ourselves
+        # A backward override disables FP8 compute but keeps the forward workspace.
+        shard_workspace = (
+            bwd_args.fp8 or bwd_args.backward_override is not None
+        ) and not bwd_args.is_weight_param_quantized
         nvtx_range_push(f"{nvtx_label}.fsdp_gather")
         _fsdp_gather_tensors(
             bwd_args.fsdp_group,
             bwd_args.fsdp_shapes,
             inputmat,
-            weight_fp8 if bwd_args.fp8 and not bwd_args.is_weight_param_quantized else None,
+            weight_fp8 if shard_workspace else None,
         )
         nvtx_range_pop(f"{nvtx_label}.fsdp_gather")
 
@@ -1757,7 +1766,7 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
         wgrad = None
 
     # Scatter fp8 weight buffers
-    if bwd_args.fp8 and not bwd_args.is_weight_param_quantized:
+    if shard_workspace:
         _fsdp_scatter_tensors(bwd_args.fsdp_group, weight_fp8)
     return (
         wgrad,

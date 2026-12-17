@@ -1891,9 +1891,8 @@ def test_linear_fsdp_plain_dgrad():
     torch.testing.assert_close(x.grad, grad @ layer.weight)
 
 
-@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
-@pytest.mark.parametrize("input_grad", [False, True])
-def test_linear_fsdp_fp8_workspace(monkeypatch, input_grad):
+@pytest.fixture
+def linear_fsdp_group(monkeypatch):
     from transformer_engine.pytorch import distributed
 
     monkeypatch.setattr(
@@ -1902,16 +1901,39 @@ def test_linear_fsdp_fp8_workspace(monkeypatch, input_grad):
         lambda data, group, new_buffer: data.flatten().clone(),
     )
     monkeypatch.setattr(distributed, "gather_split_1d_tensor", lambda data, group: data.clone())
+    return object()
+
+
+def test_linear_fsdp_return_input(linear_fsdp_group):
+    layer = Linear(64, 32, device="cuda", bias=False, params_dtype=torch.float32, return_input=True)
+    layer.fsdp_group = linear_fsdp_group
+    x = torch.randn(32, 64, device="cuda", requires_grad=True)
+    original = x.detach().clone()
+    y, returned = layer(x)
+    torch.testing.assert_close(x, original)
+    torch.testing.assert_close(returned, original)
+    dy, dr = torch.randn_like(y), torch.randn_like(x)
+    torch.autograd.backward((y, returned), (dy, dr))
+    torch.testing.assert_close(x.grad, dy @ layer.weight + dr)
+    torch.testing.assert_close(layer.weight.grad, dy.T @ original)
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+@pytest.mark.parametrize("input_grad", [False, True])
+@pytest.mark.parametrize("override", [None, "high_precision", "dequantized"])
+def test_linear_fsdp_fp8_workspace(linear_fsdp_group, input_grad, override):
     layer = Linear(64, 32, device="cuda", bias=False, params_dtype=torch.bfloat16)
-    layer.fsdp_group = object()
+    layer.fsdp_group = linear_fsdp_group
     x = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16, requires_grad=input_grad)
     dy = torch.randn(32, 32, device="cuda", dtype=x.dtype)
     for first in (True, False):
         layer.zero_grad(set_to_none=True)
         x.grad = None
-        with autocast(enabled=True, recipe=recipe.Float8CurrentScaling()):
+        with autocast(enabled=True, recipe=recipe.Float8CurrentScaling(backward_override=override)):
             y = layer(x, is_first_microbatch=first)
         y.backward(dy)
+        buffers = layer._fp8_workspaces["weight"].get_data_tensors()
+        assert all(buf is None or buf.ndim == 1 for buf in buffers)
         if first:
             reference = y.detach(), layer.weight.grad, x.grad
         else:
