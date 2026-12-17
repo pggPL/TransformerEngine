@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#
+# See LICENSE for license information.
+
+set -euo pipefail
+
+root=${TE_PATH:-$(cd "$(dirname "$0")/../.." && pwd)}
+cd "$root/tests/lean"
+export ELAN_TOOLCHAIN="$(cat lean-toolchain)"
+if [[ -z "${LEAN_PATH:-}" ]]; then
+    LEAN_PATH=$(lake env printenv LEAN_PATH)
+fi
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+export LEAN_PATH="$work:$LEAN_PATH"
+export PYTHONDONTWRITEBYTECODE=1
+cp ./*.lean "$work/"
+src=$PWD
+cd "$work"
+python3 "$src/layouts.py"
+python3 "$src/extract.py"
+lean --version
+for module in Decisions Policy LinearMath Queue Operator Runs Gradient Minibatch Rounding Complete; do
+    lean -DwarningAsError=true -o "$module.olean" "$module.lean" | tee "$module.log"
+    if grep -Eq 'sorryAx|ofReduceBool|ofReduceNat' "$module.log"; then
+        exit 1
+    fi
+done

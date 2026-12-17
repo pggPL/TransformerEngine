@@ -2029,6 +2029,17 @@ def test_te_modules_compile(module, fp8_recipe, compile_mode):
     _run_module_compile_test(model, fp8_recipe, compile_mode, 64)
 
 
+@pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
+def test_linear_compile_frozen_weight_bias_grad():
+    layer = te.Linear(16, 16, device="cuda", params_dtype=torch.float32)
+    layer.weight.requires_grad_(False)
+    x = torch.ones(16, 16, device="cuda", requires_grad=True)
+    dy = torch.arange(1, 17, device="cuda", dtype=x.dtype).expand_as(x)
+    torch.compile(layer, fullgraph=True)(x).backward(dy)
+    assert layer.weight.grad is None
+    torch.testing.assert_close(layer.bias.grad, dy.sum(0))
+
+
 _non_2d_cases = [
     pytest.param((64,), None, id="rank1-bf16"),
     pytest.param((2, 4, 4, 64), None, id="rank4-bf16"),
