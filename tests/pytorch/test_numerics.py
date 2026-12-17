@@ -1880,6 +1880,47 @@ def test_linear_accuracy_delay_wgrad_compute(dtype, bs, model, bias, fuse_wgrad_
         torch.testing.assert_close(o, o_ref, rtol=0, atol=0)
 
 
+def test_linear_fsdp_plain_dgrad():
+    layer = Linear(64, 32, device="cuda", bias=False, params_dtype=torch.float32)
+    layer.weight.requires_grad_(False)
+    layer.fsdp_group = object()  # No activation or FP8 workspace requires a collective.
+    x = torch.randn(16, 64, device="cuda", requires_grad=True)
+    y = layer(x)
+    grad = torch.randn_like(y)
+    y.backward(grad)
+    torch.testing.assert_close(x.grad, grad @ layer.weight)
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+@pytest.mark.parametrize("input_grad", [False, True])
+def test_linear_fsdp_fp8_workspace(monkeypatch, input_grad):
+    from transformer_engine.pytorch import distributed
+
+    monkeypatch.setattr(
+        distributed,
+        "split_tensor_into_1d_equal_chunks",
+        lambda data, group, new_buffer: data.flatten().clone(),
+    )
+    monkeypatch.setattr(distributed, "gather_split_1d_tensor", lambda data, group: data.clone())
+    layer = Linear(64, 32, device="cuda", bias=False, params_dtype=torch.bfloat16)
+    layer.fsdp_group = object()
+    x = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16, requires_grad=input_grad)
+    dy = torch.randn(32, 32, device="cuda", dtype=x.dtype)
+    for first in (True, False):
+        layer.zero_grad(set_to_none=True)
+        x.grad = None
+        with autocast(enabled=True, recipe=recipe.Float8CurrentScaling()):
+            y = layer(x, is_first_microbatch=first)
+        y.backward(dy)
+        if first:
+            reference = y.detach(), layer.weight.grad, x.grad
+        else:
+            torch.testing.assert_close(y, reference[0])
+            torch.testing.assert_close(layer.weight.grad, reference[1])
+            if input_grad:
+                torch.testing.assert_close(x.grad, reference[2])
+
+
 def test_linear_fsdp2_autocast_dgrad():
     layer = Linear(64, 32, device="cuda", bias=False, params_dtype=torch.float32)
     layer._is_fsdp2 = True  # Simulate the save policy with a materialized weight.

@@ -1038,13 +1038,10 @@ def quantize_weight(
             workspace = None
 
     # FSDP gather on cached workspace
-    if (
-        workspace is not None
-        and tensor is not None
-        and fsdp_group is not None
-        and workspace.data.shape != tensor.data.shape
-    ):
-        _fsdp_gather_tensors(fsdp_group, [tensor.data.shape], workspace)
+    if workspace is not None and fsdp_group is not None:
+        shapes = [getattr(buf, "_te_fsdp_shape", None) for buf in workspace.get_data_tensors()]
+        if any(shape is not None for shape in shapes):
+            _fsdp_gather_tensors(fsdp_group, shapes, workspace)
 
     # Cache hit — update in-place and return
     if workspace is not None:

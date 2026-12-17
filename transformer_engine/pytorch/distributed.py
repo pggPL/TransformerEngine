@@ -2144,50 +2144,57 @@ def _get_module_fsdp_state(module):
     return fsdp_state
 
 
+def _fsdp_targets(tensors):
+    for tensor in tensors:
+        if not isinstance(tensor, torch.Tensor):
+            yield None, False
+        elif isinstance(tensor, QuantizedTensor):
+            for target in tensor.get_data_tensors():
+                yield target, True
+        else:
+            yield tensor, False
+
+
 def _fsdp_scatter_tensors(
     fsdp_group: dist_group_type,
     *tensors: torch.Tensor,
 ):
     shapes = []
     if fsdp_group is not None:
-        for t in tensors:
-            if isinstance(t, torch.Tensor):
-                targets = t.get_data_tensors() if isinstance(t, QuantizedTensor) else [t]
-                for target in targets:
-                    shapes.append(target.data.shape)
-                    safely_set_viewless_tensor_data(
-                        target,
-                        split_tensor_into_1d_equal_chunks(target.data, fsdp_group, new_buffer=True),
-                    )
-            else:
+        for target, quantized in _fsdp_targets(tensors):
+            if target is None:
                 shapes.append(None)
+                continue
+            shapes.append(target.data.shape)
+            if quantized:
+                # The next microbatch can reuse this buffer outside the autograd context.
+                target._te_fsdp_shape = target.data.shape
+            safely_set_viewless_tensor_data(
+                target,
+                split_tensor_into_1d_equal_chunks(target.data, fsdp_group, new_buffer=True),
+            )
     return shapes
 
 
 def _fsdp_gather_tensors(
     fsdp_group: dist_group_type,
-    shapes: List[Tuple[int, ...]],
+    shapes: List[Optional[Tuple[int, ...]]],
     *tensors: torch.Tensor,
 ):
-    if fsdp_group is not None:
-        if len(shapes) != len(tensors):
-            raise ValueError(
-                "Number of tensors and tensor shapes must be equal, "
-                f"but got {len(shapes)} shapes and {len(tensors)} tensors."
+    if fsdp_group is None:
+        return
+    targets = list(_fsdp_targets(tensors))
+    if len(shapes) != len(targets):
+        raise ValueError(f"Expected {len(targets)} FSDP buffer shapes, got {len(shapes)}.")
+    if any((target is None) != (shape is None) for shape, (target, _) in zip(shapes, targets)):
+        raise RuntimeError("FSDP buffer and shape presence must agree.")
+    for shape, (target, quantized) in zip(shapes, targets):
+        if target is not None:
+            safely_set_viewless_tensor_data(
+                target, gather_split_1d_tensor(target.data, fsdp_group).view(shape)
             )
-        for s, t in zip(shapes, tensors):
-            if isinstance(t, torch.Tensor):
-                if s is None:
-                    raise RuntimeError(
-                        "Internal TE error: shape is None for a non-None tensor in "
-                        "post_optimizer_step_fwd_amax_reduction. "
-                        f"Tensor type: {type(t).__name__}, tensor shape: {t.shape}."
-                    )
-                targets = t.get_data_tensors() if isinstance(t, QuantizedTensor) else [t]
-                for target in targets:
-                    safely_set_viewless_tensor_data(
-                        target, gather_split_1d_tensor(target.data, fsdp_group).view(s)
-                    )
+            if quantized and hasattr(target, "_te_fsdp_shape"):
+                del target._te_fsdp_shape
 
 
 def _is_te_module(module):

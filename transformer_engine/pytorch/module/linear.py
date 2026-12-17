@@ -1182,7 +1182,7 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
             bwd_args.fsdp_group,
             bwd_args.fsdp_shapes,
             inputmat,
-            weight_fp8,
+            weight_fp8 if bwd_args.fp8 and not bwd_args.is_weight_param_quantized else None,
         )
         nvtx_range_pop(f"{nvtx_label}.fsdp_gather")
 
