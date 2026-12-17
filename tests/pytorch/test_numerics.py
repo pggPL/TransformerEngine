@@ -1880,6 +1880,92 @@ def test_linear_accuracy_delay_wgrad_compute(dtype, bs, model, bias, fuse_wgrad_
         torch.testing.assert_close(o, o_ref, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("input_grad", [False, True])
+@pytest.mark.parametrize("delay", [False, True])
+def test_linear_frozen_weight_bias_grad(input_grad, delay):
+    if delay and NVTE_TEST_NVINSPECT_ENABLED:
+        pytest.skip("Delayed wgrad compute is not supported in debug mode.")
+    layer = Linear(16, 16, device="cuda", params_dtype=torch.float32, delay_wgrad_compute=delay)
+    layer.weight.requires_grad_(False)
+    x = torch.ones(2, 8, 16, device="cuda", requires_grad=input_grad)
+    dy = torch.arange(1, 17, device="cuda", dtype=x.dtype).expand_as(x)
+    calls = []
+    if delay:
+        layer.register_wgrad_accumulation_and_reduce_hooks(lambda: calls.append(True))
+    layer(x).backward(dy)
+    if delay:
+        layer.backward_dw()
+        assert calls == [True]
+    assert layer.weight.grad is None
+    torch.testing.assert_close(layer.bias.grad, dy.sum((0, 1)))
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("freeze_bias", [False, True])
+def test_linear_delayed_parameter_grads(split, freeze_bias):
+    if NVTE_TEST_NVINSPECT_ENABLED:
+        pytest.skip("Delayed wgrad compute is not supported in debug mode.")
+    layer = Linear(
+        16,
+        16,
+        device="cuda",
+        params_dtype=torch.float32,
+        delay_wgrad_compute=True,
+        parameters_split={"a": 5, "b": 11} if split else None,
+    )
+    if split and freeze_bias:
+        layer.a_weight.requires_grad_(False)
+    if freeze_bias:
+        (layer.b_bias if split else layer.bias).requires_grad_(False)
+
+    dy = torch.arange(1, 17, device="cuda", dtype=torch.float32).repeat(16, 1)
+    for scale in (1, 2):
+        x = torch.full_like(dy, scale, requires_grad=True)
+        layer(x).backward(dy)
+    for step in (1, 2):
+        layer.backward_dw()
+        dw = dy.T @ torch.full_like(dy, 1 if step == 1 else 3)
+        db = dy.sum(0) * step
+        for name, param in layer.named_parameters():
+            if not param.requires_grad:
+                assert param.grad is None
+                continue
+            expected = dw if name.endswith("weight") else db
+            if split:
+                expected = expected[:5] if name.startswith("a_") else expected[5:]
+            torch.testing.assert_close(param.grad, expected)
+
+
+@pytest.mark.parametrize("delay", [False, True])
+@pytest.mark.parametrize("first", [None, False, True])
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_linear_main_grad_microbatches(delay, first, overwrite):
+    if delay and NVTE_TEST_NVINSPECT_ENABLED:
+        pytest.skip("Delayed wgrad compute is not supported in debug mode.")
+    layer = Linear(
+        16,
+        16,
+        device="cuda",
+        params_dtype=torch.float32,
+        bias=False,
+        delay_wgrad_compute=delay,
+        fuse_wgrad_accumulation=True,
+    )
+    weight = layer.weight
+    weight.main_grad = torch.full_like(weight, 7)
+    weight.overwrite_main_grad = overwrite
+    expected = 7
+    for scale, flag in ((1, first), (2, False)):
+        x = torch.full_like(weight, scale, requires_grad=True)
+        layer(x, is_first_microbatch=flag).sum().backward()
+        if delay:
+            torch.testing.assert_close(weight.main_grad, torch.full_like(weight, expected))
+            layer.backward_dw()
+        expected = 16 * scale + (0 if overwrite or flag else expected)
+        torch.testing.assert_close(weight.main_grad, torch.full_like(weight, expected))
+        assert weight.grad is None
+
+
 @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
 def test_linear_delay_wgrad_compute_with_consumed_fp8_bias_grad():
     if NVTE_TEST_NVINSPECT_ENABLED:
