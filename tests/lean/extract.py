@@ -10,12 +10,14 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 
 import abstract as e
+from delayed_grad import checked_accumulate
 
 
 if not __debug__:
     raise RuntimeError("The extractor requires Python assertions")
 
 env = e.make_env()
+env["_accumulate_delayed_grad"] = checked_accumulate(env["_accumulate_delayed_grad"])
 tree = ast.parse((e.ROOT / "module/linear.py").read_text())
 
 
@@ -97,15 +99,32 @@ select_dx = fragment(
 
 class Tensor(e.Tensor):
     grad = None
+    start = 0
+    add_count = 0
+
+    def to(self, dtype):
+        result = Tensor(self.shape, dtype)
+        result.source = getattr(self, "source", self)
+        result.start = self.start
+        return result
 
     def split(self, sizes, dim):
         assert dim == 0 and sum(sizes) == self.shape[0]
-        return [Tensor((n, *self.shape[1:]), self.dtype) for n in sizes]
+        parts = []
+        start = self.start
+        for n in sizes:
+            part = Tensor((n, *self.shape[1:]), self.dtype)
+            part.source = getattr(self, "source", self)
+            part.start = start
+            parts.append(part)
+            start += n
+        return parts
 
     def is_contiguous(self):
         return True
 
     def add_(self, other):
+        self.add_count += 1
         self.added = other
 
     def sum(self, dim):
@@ -305,6 +324,54 @@ def backward(c):
     return result
 
 
+def backward_dw(c):
+    store = env["WeightGradStore"](True)
+    events = []
+
+    def job(i):
+        events.append(i)
+        return None, None
+
+    if c.queued:
+        store.put([0], job)
+        store.put([1], job)
+    obj = NS(
+        wgrad_store=store,
+        weight_names=["w"],
+        w=NS(requires_grad=c.trainable),
+        fuse_wgrad_accumulation=True,
+        use_bias=False,
+        _trigger_wgrad_accumulation_and_reduce_hooks=lambda: events.append("hook"),
+    )
+    obj.need_backward_dw = lambda: env["need_backward_dw"](obj)
+    env["torch"].distributed = NS(is_initialized=lambda: False)
+    try:
+        env["backward_dw"](obj)
+    except RuntimeError as exc:
+        if not str(exc).startswith("Pop empty queue") or events:
+            raise
+        return dict(failed=True, popped=False, hooked=False)
+    assert events in ([], ["hook"], [0], [0, "hook"]), events
+    assert store.context.qsize() == 2 * c.queued - (0 in events)
+    return dict(failed=False, popped=0 in events, hooked="hook" in events)
+
+
+def check_splits():
+    cases = 0
+    for sizes, tail in itertools.product(((2,), (2, 2), (1, 3, 2)), ((), (16,))):
+        for flags in itertools.product((False, True), repeat=2 * len(sizes)):
+            params = []
+            for size, train, prior in zip(sizes, flags[::2], flags[1::2]):
+                p = Tensor((size, *tail), e.B)
+                p.requires_grad = train
+                p.grad = Tensor(p.shape, p.dtype) if prior else None
+                params.append(p)
+            for _ in range(2):
+                env["_accumulate_delayed_grad"](params, Tensor((sum(sizes), *tail), e.F))
+            cases += 1
+    print("Delayed gradient contract", cases, "cases")
+
+
 def dx_route(c):
     t = Tensor((16, 16), e.B if c.same else e.F) if c.extra else None
     d = mat()
@@ -443,6 +510,7 @@ def case(c):
 
 
 if __name__ == "__main__":
+    check_splits()
     parts = [
         "import Std\n\nnamespace LinearState",
         table(
@@ -466,6 +534,7 @@ if __name__ == "__main__":
             case,
         ),
         table("Operand", "override dequant", "saved", dx_case),
+        table("DW", "trainable queued", "failed popped hooked", backward_dw),
         "end LinearState",
     ]
     Path("Decisions.lean").write_text("\n\n".join(parts) + "\n")
