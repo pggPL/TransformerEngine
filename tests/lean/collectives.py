@@ -136,7 +136,7 @@ class Scale:
 
 
 def scaled_product(a, ta, b, tb, out, q, args, kw):
-    assert q is out is args[1] is kw["C"] is None and not args[-1]
+    assert q is args[1] is kw["C"] is None and not args[-1]
     expected = [
         (id(b), "amax_columnwise" if tb else "amax_rowwise", (-1, 1)),
         (id(a), "amax_rowwise" if ta else "amax_columnwise", (1, -1)),
@@ -176,6 +176,8 @@ def scaled_product(a, ta, b, tb, out, q, args, kw):
             assert dtype == B and not expected
             return Value(self.shape, self.term)
 
+    if out is not None:
+        assert out.shape == result.shape and out.dtype == F
     product = Scaled(result.shape, result.term)
     product.dtype = F
     return product, None, None, None
@@ -221,6 +223,13 @@ def install(env):
     env["tex"].generic_gemm = native
     load(env, "cpp_extensions/gemm.py", ["_nvfp4_row_scaled_gemm_inputs"])
     env["_nvfp4_unit_amax_alias"] = lambda x, key: (x, Scale(x, key))
+
+    def empty_like(tensor, dtype):
+        buf = Value(tensor.shape, None)
+        buf.dtype = dtype
+        return buf
+
+    env["torch"].empty_like = empty_like
     env["torch"].empty = lambda shape, **kw: Value(tuple(shape), None)
 
     def gather_buffer(dst, src, group, async_op=False):

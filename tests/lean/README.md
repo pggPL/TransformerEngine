@@ -86,46 +86,67 @@ of a bias returned separately or added after communication. They do not run
 Dynamo, the dispatcher, ONNX export, debug mode, CPU offloading, parameter
 splitting or distributed weight wrappers.
 
-## Parallel values and recomputation
+## Configurations of public Linear
 
-[profiles.py](profiles.py) runs the same public entry point on selected
-products of recipe, communication, cache and replay choices. The script
-compares expressions for each field across all runs that share its key.
-A disagreement fails extraction. The 12,434 runs produce 156 field keys
-in `ExtractedParallel.lean`. These products are separate from the 17-flag
-local proof and from the fake versus real metadata checks below.
+[LinearConfig.lean](LinearConfig.lean) defines `LinearConfig` and `ValidConfig`.
+A block fixes a recipe, parallel mode, communication backend, overlap,
+backward precision and sharding policy. Its remaining axes form a Cartesian
+product. Edit these definitions when changing the supported combinations.
 
-- The native families are DelayedScaling (eager), Float8CurrentScaling,
-  Float8BlockScaling, MXFP8BlockScaling and NVFP4BlockScaling. CustomRecipe
-  examples use MXFP4, identity and a hybrid with independent row and column
-  quantizers. Custom factories and recipe construction are outside the proof.
-- [collectives.py](collectives.py) models all-gather, all-reduce and
-  reduce-scatter, including Userbuffers and cuBLASMp with and without
-  retained input. It tracks row and column operands separately. The
-  row-scaled NVFP4 path checks the source and axis of each rescaling factor.
-- The weight gradient can be returned or written to `main_grad` on the
-  first and subsequent microbatches. The overlap cases exercise immediate
-  writes. Outside overlap the profiles also cover delayed writes. The fused
-  subset excludes row-scaled NVFP4 and sequence-parallel MXFP4.
-- Replay runs the first forward and a recomputed forward under TE's two
-  checkpoint modes. The comparison assumes identical effective scales and
-  randomness. Manual FSDP runs the Python split and gather wrappers with
-  abstract shards, including two calls sharing a cached weight. FSDP2
-  assumes a materialized parameter and exercises workspace reconstruction.
+[ExportConfig.lean](ExportConfig.lean) exports all 2,808 blocks.
+[profiles.py](profiles.py) executes the public entry point on each of the
+18,859,080 configurations with symbolic matrix operands. It checks the number
+of distinct Python argument assignments in each block. It also runs 80
+additional manual FSDP cases to exercise workspace reuse across calls.
+The default worker limit is the smaller of 24 and the CPU count. Set
+`TE_LEAN_JOBS` to adjust it. Both modes of the QA script run this entire
+product. The optional concrete comparison only affects the separate
+symbolic decision trees.
 
-[Parallel.lean](Parallel.lean) specifies the expected rank-local products
-and communication order. [ParallelProofs.lean](ParallelProofs.lean) proves
-the extracted expressions agree for arbitrary matrices under the GEMM
-contracts. It checks bias placement, cache contents, replay, quantized
-boundaries and the distinct MXFP4 gather and requantization order.
-For unquantized tensor parallelism, `column_tp` and `row_tp` relate the
-results to sums over any number of ranks given all-reduce equations.
-`column_sp` and `row_sp` use gather and reduce-scatter equations and a
-bijection between local and global rows. `stack_shard` and `shard_stack`
-prove both round trips under that bijection.
-The model assumes correct collective values, buffer lifetimes and ordering.
-It does not establish synchronization, numerical accuracy, RNG restoration
-or support for every combination on a given device.
+Python checks the returned aliases, requested gradients, unmodified public
+input, delayed queue and untouched buffers. It groups expressions for each
+field into 180 keys. Every observation for the same key must agree. Each
+completed block contributes its exact axes to `CheckedBlocks.lean`.
+[ConfigProofs.lean](ConfigProofs.lean) proves `coverage` by checking equality
+of the completed and required lists, including their contents and order.
+`linear_correct` proves that every valid configuration is covered and that
+the result assembled from the extracted expressions equals the matrix
+specification under `TexContracts`. It covers both ways to reduce the bias.
+This trusts the Python execution, mapping of flags to arguments, field
+classification and reporting of completed blocks.
+
+| Axis | Choices and constraints in the value model |
+| --- | --- |
+| Recipe | Plain, DelayedScaling, Float8CurrentScaling, Float8BlockScaling, MXFP8BlockScaling, NVFP4BlockScaling and selected CustomRecipe quantizers including MXFP4, identity and hybrid |
+| Communication | Single, row or column TP with optional SP. Userbuffers has 12 overlap choices for plain, current, delayed and MXFP8. cuBLASMp adds NVFP4 and uses six choices with or without retained input. |
+| Sharding and cache | Off, manual FSDP or FSDP2. Microbatch marker absent, first or subsequent. Cached hits and refreshes require a cacheable weight. Identity and hybrid examples use no marker. |
+| Gradients | All input and weight requests, including neither. Bulk overlap uses both gradients when enabled. Bias may be absent, frozen or trainable, applied or returned. Returning the input varies independently. |
+| Weight write | Immediate or delayed, with optional fused accumulation or explicit overwrite. Bulk wgrad excludes delay as required by `WeightGradStore`. |
+| Precision | Regular, high-precision or dequantized backward where modeled. Overrides disable backward overlap. DelayedScaling runs eagerly without saving the original input. |
+| Boundaries | Training includes quantized dgrad and inference includes quantized output for the modeled destination formats. cuBLASMp reduce-scatter and bulk wgrad constrain the destination. Differentiable quantized outputs are outside this model. |
+| Replay | Both checkpoint modes and ordinary training, with and without compilation where supported. Inference has no replay. |
+
+[collectives.py](collectives.py) models all-gather, all-reduce and
+reduce-scatter. It tracks row and column operands separately. Row-scaled
+NVFP4 checks the source and axis of each rescaling factor. Manual FSDP
+executes the Python split and gather wrappers with abstract shards. FSDP2
+assumes a materialized parameter and exercises workspace reconstruction.
+Replay assumes identical effective scales and randomness. A prepopulated
+cache represents the current quantized weight.
+
+[Parallel.lean](Parallel.lean) specifies rank-local products and communication
+order. [ParallelProofs.lean](ParallelProofs.lean) checks both ways to add a
+returned input gradient, quantization relative to communication and the
+MXFP4 and hybrid fallback paths. For unquantized TP and SP, `column_tp`,
+`row_tp`, `column_sp` and `row_sp` relate the results to sums over any number
+of ranks given collective equations and a bijection of local and global
+rows. `stack_shard` and `shard_stack` prove both round trips.
+
+The domain describes effective flags for the prepared 2D BF16 module.
+Its equivalence to all legal calls of the Python API is unproved. Recipe
+construction, arbitrary factories, synchronization, buffer lifetimes,
+numerical accuracy, RNG restoration and hardware support are assumptions.
+The fake and real metadata checks below have a separate domain.
 
 ## Function contracts
 

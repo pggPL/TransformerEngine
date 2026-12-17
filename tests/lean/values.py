@@ -53,7 +53,9 @@ class Value(Tensor):
         return Value(self.shape, self.term)
 
     def detach(self):
-        return self.clone()
+        detached = self.clone()
+        detached.data = detached
+        return detached
 
     def sum(self, dim):
         assert dim == (0,) and self.ndim == 2
@@ -61,6 +63,16 @@ class Value(Tensor):
 
     def reshape(self, *shape):
         assert self.ndim == 2 and shape in ((-1, self.shape[1]), (self.shape,))
+        return self
+
+    def copy_(self, other):
+        assert self.shape == other.shape
+        self.term = other.term
+        return self
+
+    def add_(self, other):
+        assert self.shape == other.shape
+        self.term = f"(t.adds.fusedAdd {self.term} {other.term})"
         return self
 
     def __add__(self, other):

@@ -9,11 +9,11 @@ open Joint TELinear
 
 inductive Mode where
   | single | column | row | colSP | rowSP
-  deriving DecidableEq
+  deriving DecidableEq, Repr
 
 inductive Precision where
   | plain | normal | high | dequant
-  deriving DecidableEq
+  deriving DecidableEq, Repr
 
 inductive Bias where
   | absent | returned | fused | separate
@@ -96,5 +96,17 @@ def expectedDW (d : Mode) (p : Precision) (a : Data d l m n k) :=
     | .dequant => q.input a.x
   let g := if p = .normal then q.gradCol a.g else a.g
   dW (fullG net d g) (fullX net d x)
+
+def expectedOutput (d : Mode) (b : Bool) (a : Data d l m n k) :=
+  let x := fullX net d (q.input a.x)
+  let w := q.weight a.w
+  if d == .row || d == .rowSP then
+    let y := localY net d (q.output (mm x (tr w)))
+    if b then plusBias y a.b else y
+  else localY net d (q.output (forward x w (if b then a.b else 0)))
+
+def expectedQuantDX (d : Mode) (extra : Bool) (a : Data d l m n k) :=
+  let g := fullG net d (q.grad a.g)
+  localX net d (q.dx (dX g (q.weightCol a.w))) + if extra then a.r else 0
 
 end ParallelLinear

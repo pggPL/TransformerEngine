@@ -4,14 +4,17 @@
 
 """Extract Linear values for recipe, parallel, sharding and replay profiles."""
 
+import functools
 import itertools
+import math
+import os
 from contextlib import nullcontext
+from multiprocessing import Pool
 from pathlib import Path
 from types import SimpleNamespace as NS
 
 import blocks
 import collectives as comm
-import metadata
 import public_linear
 import values
 from abstract import B, Tensor, load
@@ -57,7 +60,15 @@ def install_custom(env):
         ("identity", "IdentityQuantizer", "_maybe_cast"),
         ("hybrid", "HybridQuantizer", "_columnwise_src_from_rowwise"),
     ):
-        methods = load(env, f"tensor/{kind}_tensor.py", [helper, "quantize_impl"], name)
+        methods = load(
+            env,
+            f"tensor/{kind}_tensor.py",
+            [helper, "quantize_impl", "is_requantization_safe"],
+            name,
+        )
+        methods.update(
+            load(env, "quantized_tensor.py", ["supports_only_rowwise_all_gather"], "Quantizer")
+        )
         env[name] = type(name, (), dict(common, **methods, internal=True, dtype=None))
 
 
@@ -138,11 +149,18 @@ def run(
     compiling=False,
     replay="off",
     save=False,
+    inference=False,
     output=False,
     grad=False,
     fuse=False,
     delay=False,
     first=False,
+    known=True,
+    present=False,
+    overwrite=False,
+    need_dx=True,
+    need_dw=True,
+    train_bias=True,
 ):
     fp8 = recipe != "plain"
     c = NS(
@@ -165,7 +183,7 @@ def run(
         override=override != "normal",
         dequant=override == "dequant",
         save=save,
-        known=fsdp != "manual" and recipe not in ("identity", "hybrid"),
+        known=known,
         first=first,
         compiling=compiling,
     )
@@ -176,7 +194,11 @@ def run(
     for v in (x, w, b):
         if v is not None:
             v.data = v
-            v.requires_grad = True
+    x.requires_grad = need_dx
+    w.requires_grad = need_dw
+    w.overwrite_main_grad = overwrite
+    if b is not None:
+        b.requires_grad = train_bias
     w.main_grad = Value(w.shape, "a.old")
 
     def quantizer(role):
@@ -202,22 +224,32 @@ def run(
             return q
         return blocks.quantizer(env, recipe, role)
 
-    layer = public_linear.module(env, c, w, b, quantizer, None)
+    workspace = None
+    if present:
+        qw = quantizer("weight")
+        qw.internal = False
+        qw.set_usage(rowwise=True, columnwise=True)
+        workspace = env["tex"].quantize(w, qw)
+    layer = public_linear.module(env, c, w, b, quantizer, workspace)
     region = env["activation_recompute_forward"]
     if replay != "off":
         with region(True, False):
-            first, fb, fx, _ = public_linear.forward(env, c, layer, x, replay == "nonReentrant")
-            original = (first.term, option(fb), option(fx))
+            initial, fb, fx, _ = public_linear.forward(env, c, layer, x, replay == "nonReentrant")
+            original = (initial.term, option(fb), option(fx))
+        comm.buffers(env, c)
+        assert x.data is x, "checkpoint input was sharded in place"
     with region(True, True) if replay != "off" else nullcontext():
-        y, rb, rx, ctx = public_linear.forward(env, c, layer, x, not output)
+        y, rb, rx, ctx = public_linear.forward(env, c, layer, x, not inference)
     if replay != "off":
         assert (y.term, option(rb), option(rx)) == original
+    assert x.data is x, "public input was sharded in place"
     assert rx is (x if extra else None) and rb is (b if c.returnB else None)
     cache = layer._fp8_workspaces.get("weight")
     result = dict(y=y.term, cache=option(cache))
     if replay != "off":
         result["initial"] = original[0]
-    if output:
+    if inference:
+        assert w.main_grad.term == "a.old"
         return result
     g = Value((L if mode == "rowSP" else M, N), "a.g")
     r = Value(x.shape, "a.r") if rx is not None else None
@@ -231,14 +263,22 @@ def run(
             assert db is None
             db = b.grad
     if rb is not None:
-        assert db is None
+        assert db is None and b.grad is None
         db = Value((N,), "a.h")
     elif hasattr(y, "external_bias"):
-        assert db is None and y.external_bias is b
+        assert db is None and y.external_bias is b and b.grad is None
         db = g.sum((0,))
-    if fuse:
-        assert dw is None and w.grad is None
-        return dict(result, dx=dx.term, main=w.main_grad.term, bias=option(db))
+    if not train_bias or b is None:
+        assert b is None or b.grad is None
+        db = None
+    assert (dx is not None) == need_dx
+    assert (dw is not None) == (need_dw and not fuse)
+    assert (db is not None) == (b is not None and train_bias)
+    if need_dx:
+        result["dx"] = dx.term
+    if fuse and need_dw:
+        assert w.grad is None
+        return dict(result, main=w.main_grad.term, bias=option(db))
     assert w.main_grad.term == "a.old"
     if fsdp == "manualCached" and fp8:
         again, _, _, second = public_linear.forward(env, c, layer, x, True)
@@ -250,153 +290,195 @@ def run(
             dw.term,
             option(db) if not hasattr(y, "external_bias") else "none",
         )
-    return dict(result, dx=dx.term, dw=dw.term, bias=option(db))
+    if need_dw:
+        result["dw"] = dw.term
+    return dict(result, bias=option(db))
 
 
-def scenarios():
-    for recipe, mode, bias, extra in itertools.product(
-        ("identity", "hybrid"), MODES[:3], ("use", "absent", "returnB"), (False, True)
-    ):
-        yield dict(recipe=recipe, mode=mode, bias=bias, extra=extra)
+def configurations(line):
+    size, recipe, mode, overlap, backend, precision, fsdp, *axes = line.split()
+    inputs = [axis.split(",") for axis in axes]
+    assert len(inputs) == 8 and all(len(set(xs)) == len(xs) for xs in inputs)
+    assert math.prod(map(len, inputs)) == int(size)
+    fixed = dict(
+        recipe=recipe,
+        mode=mode,
+        overlap="" if overlap == "off" else overlap,
+        mp=backend in ("mp", "retained"),
+        retained=backend == "retained",
+        override="normal" if precision == "plain" else precision,
+        fsdp=fsdp,
+    )
+    seen = set()
+    for request, micro, write, bias, replay, save, compiling, extra in itertools.product(*inputs):
+        case = dict(
+            fixed,
+            need_dx=request in ("both", "dx", "quantBoth", "quantDX"),
+            need_dw=request in ("both", "dw", "quantBoth"),
+            grad=request in ("quantBoth", "quantDX"),
+            output=request == "output",
+            inference=request in ("output", "inference"),
+            known=micro != "off",
+            first=micro in ("first", "refresh"),
+            present=micro in ("hit", "refresh"),
+            delay=write.startswith("delayed"),
+            fuse=write not in ("direct", "delayed"),
+            overwrite=write in ("overwrite", "delayedOverwrite"),
+            bias={"frozen": "use", "returnFrozen": "returnB"}.get(bias, bias),
+            train_bias=bias in ("use", "returnB"),
+            replay=replay,
+            save=save == "true",
+            compiling=compiling == "true",
+            extra=extra == "true",
+        )
+        seen.add(tuple(case.values()))
+        yield case
+    assert len(seen) == int(size), f"Configuration alias in {line}"
+
+
+def additional_cases():
     for recipe, mode in itertools.product(RECIPES, MODES):
         yield dict(recipe=recipe, mode=mode, fsdp="manualCached")
-        overrides = ("normal",) if recipe in ("plain", "delayed") else ("normal", "dequant", "high")
-        for override, bias, extra, fsdp in itertools.product(
-            overrides, ("absent", "use", "returnB"), (False, True), ("off", "fsdp2", "manual")
-        ):
-            yield dict(
-                recipe=recipe, mode=mode, override=override, bias=bias, extra=extra, fsdp=fsdp
-            )
-        for replay, fsdp, compiling, save, bias, extra in itertools.product(
-            ("reentrant", "nonReentrant"),
-            ("off", "fsdp2"),
-            (False, True),
-            (False, True),
-            ("use", "returnB"),
-            (False, True),
-        ):
-            if recipe == "delayed" and (compiling or save):
-                continue
-            yield dict(
-                recipe=recipe,
-                mode=mode,
-                replay=replay,
-                fsdp=fsdp,
-                compiling=compiling,
-                save=save,
-                bias=bias,
-                extra=extra,
-            )
-        for delay, fsdp in itertools.product((False, True), ("off", "fsdp2")):
-            if delay:
-                yield dict(recipe=recipe, mode=mode, delay=True, fsdp=fsdp)
-            if recipe.startswith("nvRow") or (recipe == "mx4" and mode.endswith("SP")):
-                continue
-            for first, override in itertools.product((False, True), overrides):
-                yield dict(
-                    recipe=recipe,
-                    mode=mode,
-                    delay=delay,
-                    fsdp=fsdp,
-                    fuse=True,
-                    first=first,
-                    override=override,
-                )
-    for mp, profile in ((False, metadata.OVERLAP), (True, metadata.MP)):
-        for recipe, overlap, retained, replay, fsdp in itertools.product(
-            (*profile["recipe"], "delayed"),
-            profile["overlap"],
-            (False, True) if mp else (False,),
-            ("off", "reentrant", "nonReentrant"),
-            ("off", "fsdp2"),
-        ):
-            mode = "rowSP" if overlap.startswith("rsF") or overlap.endswith("agD") else "colSP"
-            case = dict(
-                recipe=recipe,
-                mode=mode,
-                overlap=overlap,
-                mp=mp,
-                retained=retained,
-                replay=replay,
-                fsdp=fsdp,
-                compiling=recipe != "delayed",
-            )
-            yield case
-            yield dict(case, fuse=True, first=True)
-            yield dict(case, fuse=True, first=False)
-    for recipe in ("current", "delayed", *metadata.OUTPUTS["recipe"]):
-        yield dict(recipe=recipe, mode="single", output=True)
-        yield dict(recipe=recipe, mode="single", grad=True)
-
-
-def trace():
-    env = setup()
-    for case in scenarios():
-        try:
-            yield case, run(env, **case)
-        except Exception:
-            print("Failed configuration", case, flush=True)
-            raise
 
 
 def index(case, values):
     mode = case["mode"]
-    quant = case["recipe"] not in ("plain", "identity")
+    recipe = case["recipe"]
+    quant = recipe not in ("plain", "identity")
     precision = case.get("override", "normal") if quant else "plain"
     bias = case.get("bias", "use")
-    col_fallback = case["recipe"] == "mx4" and mode == "colSP"
-    row_fallback = case["recipe"] == "mx4" and mode == "rowSP"
+    col_fallback = recipe in ("mx4", "hybrid") and mode == "colSP"
+    row_fallback = recipe in ("mx4", "hybrid") and mode == "rowSP"
     if col_fallback:
         yield "recastY", (bias == "use",), values["y"]
     elif case.get("output"):
-        yield "output", (), values["y"]
+        yield "output", (mode, bias == "use"), values["y"]
     else:
         yield "y", (mode, quant, bias == "use"), values["y"]
-    if "initial" in values:
+    if case.get("replay", "off") != "off":
         if col_fallback:
             yield "recastFirst", (bias == "use",), values["initial"]
         else:
             yield "initial", (mode, quant, bias == "use"), values["initial"]
-    enabled = (
-        quant and case.get("fsdp", "off") in ("off", "manualCached") and case["recipe"] != "hybrid"
-    )
+    enabled = quant and case.get("fsdp") != "fsdp2" and case.get("known", True)
     yield "cache", (enabled,), values["cache"]
-    if "dx" in values:
-        if row_fallback and precision == "normal":
+    if case.get("inference"):
+        return
+    if case.get("need_dx", True):
+        if case.get("grad"):
+            yield "quantDX", (mode, case["extra"]), values["dx"]
+        elif row_fallback and precision == "normal":
             yield "recastDX", (case.get("extra", False),), values["dx"]
-        elif case.get("grad"):
-            yield "quantDX", (), values["dx"]
+        elif (
+            case.get("extra")
+            and case.get("overlap", "").endswith("agD")
+            and precision in ("plain", "normal")
+        ):
+            yield "lateDX", (quant,), values["dx"]
         else:
             yield "dx", (mode, precision, case.get("extra", False)), values["dx"]
-        if "main" in values:
-            yield "mainGrad", (mode, precision, case["first"]), values["main"]
-        elif col_fallback and precision == "normal":
-            yield "recastColDW", (), values["dw"]
-        elif row_fallback and precision == "normal":
-            yield "recastRowDW", (), values["dw"]
+    if case.get("need_dw", True):
+        fused = case.get("fuse", False)
+        field = "main" if fused else "dw"
+        reset = case.get("first", False) or case.get("overwrite", False)
+        if (col_fallback or row_fallback) and precision == "normal":
+            prefix = "recastCol" if col_fallback else "recastRow"
+            if fused:
+                yield prefix + "Main", (reset,), values[field]
+            else:
+                yield prefix + "DW", (), values[field]
+        elif fused:
+            yield "mainGrad", (mode, precision, reset), values[field]
         else:
-            yield "dw", (mode, precision), values["dw"]
-        separate = mode in ("row", "rowSP") or (
-            case["recipe"] in (*blocks.BLOCK_FP8, "hybrid", "identity")
-            and case.get("override", "normal") == "normal"
-        )
-        route = dict(absent="absent", returnB="returned", use="separate" if separate else "fused")
-        yield "bias", (route[bias],), values["bias"]
+            yield "dw", (mode, precision), values[field]
+    if not case.get("train_bias", True):
+        bias = "absent"
+    separate = values["bias"].startswith("(some (db ")
+    route = dict(absent="absent", returnB="returned", use="separate" if separate else "fused")
+    yield "bias", (route[bias],), values["bias"]
+
+
+def insert(tables, field, key, value):
+    old = tables.setdefault(field, {}).setdefault(key, value)
+    if value != old:
+        raise ValueError(f"Disagreement on {field} {key}: {value} vs {old}")
+
+
+@functools.cache
+def environment():
+    return setup()
+
+
+def check(cases):
+    env = environment()
+    tables = {}
+    count = 0
+    for case in cases:
+        try:
+            values = run(env, **case)
+            for field, key, value in index(case, values):
+                insert(tables, field, key, value)
+        except Exception as exc:
+            raise RuntimeError(f"Failed configuration {case}") from exc
+        count += 1
+    return count, tables
+
+
+def check_block(line):
+    count, results = check(configurations(line))
+    assert count == int(line.split()[0])
+    return line, count, results
+
+
+def coverage(completed):
+    axes = {}
+    blocks = []
+    for line in completed:
+        _, recipe, mode, overlap, backend, precision, fsdp, *flags = line.split()
+        name = axes.setdefault(tuple(flags), f"axes{len(axes)}")
+        route = f"⟨.{recipe}, .{mode}, .{overlap}, .{backend}⟩"
+        blocks.append(f"⟨{route}, .{precision}, .{fsdp}, {name}⟩")
+    lines = ["import LinearConfig", "namespace ParallelLinear"]
+    for flags, name in axes.items():
+        fields = []
+        for axis in flags:
+            tags = [x if x in ("false", "true") else "." + x for x in axis.split(",")]
+            fields.append("[" + ", ".join(tags) + "]")
+        lines.append(f"private def {name} : Axes := ⟨{', '.join(fields)}⟩")
+    groups = []
+    for i in range(0, len(blocks), 48):
+        name = f"batch{i}"
+        groups.append(name)
+        lines.append(f"private def {name} : List Block := [" + ",\n".join(blocks[i : i + 48]) + "]")
+    lines.append("def checkedBlocks : List Block := [" + ", ".join(groups) + "].flatten")
+    lines.append("end ParallelLinear")
+    Path("CheckedBlocks.lean").write_text("\n".join(lines) + "\n")
+
+
+def extract(lines):
+    count, tables = check(additional_cases())
+    jobs = int(os.environ.get("TE_LEAN_JOBS", min(24, os.cpu_count() or 1)))
+    completed = []
+    with Pool(jobs) as pool:
+        for i, (line, n, batch) in enumerate(pool.imap(check_block, lines), 1):
+            completed.append(line)
+            count += n
+            for field, rows in batch.items():
+                for key, value in rows.items():
+                    insert(tables, field, key, value)
+            if i % 200 == 0:
+                print("Checked", i, "of", len(lines), "configuration blocks", flush=True)
+    coverage(completed)
+    return count, tables
 
 
 def emit():
     if not __debug__:
         raise RuntimeError("The extractor requires Python assertions")
-    tables = {}
-    count = 0
-    for case, values in trace():
-        count += 1
-        for field, key, value in index(case, values):
-            old = tables.setdefault(field, {}).setdefault(key, value)
-            if value != old:
-                raise ValueError(f"{case} disagrees on {field} {key}: {value} vs {old}")
+    cases = Path("configs.txt").read_text().splitlines()
+    count, tables = extract(cases)
     lines = [
-        "import Parallel",
+        "import LinearConfig",
         "namespace ParallelLinear",
         "open Joint TELinear",
         "variable {l m n k : ℕ} (net : Network l m n k) (t : Tex n k) (q : Quant n k)",
@@ -404,6 +486,8 @@ def emit():
     fields = dict(
         y=("Bool → Bool → ", "Mat (yRows d l m) n"),
         initial=("Bool → Bool → ", "Mat (yRows d l m) n"),
+        output=("Bool → ", "Mat (yRows d l m) n"),
+        quantDX=("Bool → ", "Mat (xRows d l m) k"),
         dx=("Precision → Bool → ", "Mat (xRows d l m) k"),
         dw=("Precision → ", "Mat n k"),
         mainGrad=("Precision → Bool → ", "Mat n k"),
@@ -424,11 +508,12 @@ def emit():
         ]
     )
     for name, mode, result in (
-        ("output", "single", "Mat m n"),
-        ("quantDX", "single", "Mat m k"),
         ("recastY", "colSP", "Mat m n"),
         ("recastFirst", "colSP", "Mat m n"),
         ("recastDX", "rowSP", "Mat m k"),
+        ("lateDX", "rowSP", "Mat m k"),
+        ("recastColMain", "colSP", "Mat n k"),
+        ("recastRowMain", "rowSP", "Mat n k"),
         ("recastColDW", "colSP", "Mat n k"),
         ("recastRowDW", "rowSP", "Mat n k"),
     ):

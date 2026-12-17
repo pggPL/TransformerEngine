@@ -51,11 +51,13 @@ theorem replay_correct (d : Mode) (quant b : Bool) (a : Data d l m n k) :
     initial net t q d quant b a = y net t q d quant b a := by
   cases d <;> cases quant <;> cases b <;> rfl
 
-theorem quantized_boundaries (ht : TexContracts t) (a : Data .single l m n k) :
-    output t q a = q.output (expectedY net q .single true true a) ∧
-    quantDX t q a = q.dx (expectedDX net q .single .normal false a) := by
-  simp [output, quantDX, expectedY, expectedDX, fullX, localY, fullG, localX, ht.tn, ht.nn]
-  rfl
+theorem quantized_boundaries (ht : TexContracts t) (d : Mode) (b extra : Bool)
+    (a : Data d l m n k) :
+    output net t q d b a = expectedOutput net q d b a ∧
+    quantDX net t q d extra a = expectedQuantDX net q d extra a := by
+  cases d <;> cases b <;> cases extra <;>
+    simp [output, quantDX, expectedOutput, expectedQuantDX, fullX, fullG, localY, localX,
+      ht.tn, ht.nn, plain]
 
 theorem fallback_column (ht : TexContracts t) (b : Bool) (a : Data .colSP l m n k) :
     recastY net t q b a =
@@ -64,6 +66,21 @@ theorem fallback_column (ht : TexContracts t) (b : Bool) (a : Data .colSP l m n 
       dW (q.gradCol a.g) (q.inputCol (net.gatherX (q.inputCol a.x))) ∧
     recastFirst net t q b a = recastY net t q b a := by
   cases b <;> simp [recastY, recastColDW, recastFirst, ht.tn, ht.nt]
+
+theorem column_main (ht : TexContracts t) (reset : Bool) (a : Data .colSP l m n k) :
+    recastColMain net t q reset a =
+      if reset then recastColDW net t q a else a.old + recastColDW net t q a := by
+  cases reset <;> simp [recastColMain, recastColDW, ht.adds, LinearState.exactOps]
+
+theorem row_main (ht : TexContracts t) (reset : Bool) (a : Data .rowSP l m n k) :
+    recastRowMain net t q reset a =
+      if reset then recastRowDW net t q a else a.old + recastRowDW net t q a := by
+  cases reset <;> simp [recastRowMain, recastRowDW, ht.adds, LinearState.exactOps]
+
+theorem late_dgrad (ht : TexContracts t) (quant : Bool) (a : Data .rowSP l m n k) :
+    lateDX net t q quant a =
+      expectedDX net q .rowSP (if quant then .normal else .plain) true a := by
+  cases quant <;> simp [lateDX, expectedDX, fullG, localX, ht.nn]
 
 theorem fallback_row (ht : TexContracts t) (extra : Bool) (a : Data .rowSP l m n k) :
     recastDX net t q extra a =
@@ -136,6 +153,9 @@ theorem row_sp (ht : TexContracts t) (parts : Fin p → Data .rowSP l m n k) (ra
   simp [forward_correct net q ht, dgrad_correct net q ht, wgrad_correct net q ht,
     expectedY, expectedDX, expectedDW, fullX, fullG, localX, localY, ag, rs]
 
+#print axioms column_main
+#print axioms row_main
+#print axioms late_dgrad
 #print axioms shard_stack
 #print axioms stack_shard
 #print axioms main_grad_correct
