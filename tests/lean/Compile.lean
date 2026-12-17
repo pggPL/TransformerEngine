@@ -8,6 +8,20 @@ import ExtractedMeta
 namespace LinearMeta
 open LinearState
 
+def needsColumns (c : Columns) : Bool :=
+  !c.override && !c.fsdp &&
+  ((c.gradOn && c.dx) || (!c.gradOn && c.cache && c.region && !c.replay))
+
+theorem weight_columns (c : Columns) :
+    c.fake = needsColumns c ∧ c.real = (needsColumns c && !c.dist) := by
+  simp only [Columns.real, Columns.fake, Columns.forReplay, needsColumns]
+  grind
+
+theorem local_weight_columns (c : Columns) (localWeight : c.dist = false) :
+    c.fake = c.real := by
+  rw [(weight_columns c).1, (weight_columns c).2, localWeight]
+  simp
+
 def earlyReject (r : Route) : Bool :=
   r.delay || r.fuse || r.debug || r.dist || r.manual || r.offload || r.quantized ||
   (r.gradOn && (r.fp8Out || (r.returnX && r.dx))) || r.early
@@ -77,6 +91,8 @@ theorem replay_mp_no_new_workspace (c : ReplayMp.Config) (d : Dims) (h : c.cache
     (ReplayMp.real c d).workspace = .absent ∧ (ReplayMp.fake c d).workspace = .absent := by
   simp [ReplayMp.real, ReplayMp.fake, ReplayMp.real_workspace, ReplayMp.fake_workspace, h]
 
+#print axioms weight_columns
+#print axioms local_weight_columns
 #print axioms dispatch
 #print axioms unsupported_uses_fallback
 #print axioms delayed_scaling

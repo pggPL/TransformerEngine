@@ -61,6 +61,41 @@ It also runs on one, two and three parameter splits with independently
 chosen trainability and prior gradients, twice per case. These are Python
 checks over abstract tensors. Lean does not translate or prove the decorator.
 
+## Symbolic extraction
+
+[symbolic.py](symbolic.py) handles two kinds of code. For pure Boolean
+assignments, `column_policy` reads the Python syntax trees of the real
+and fake weight-quantizer blocks and `_cache_for_recompute`. It translates
+conditionals into Lean `if` expressions with local bindings. An unknown
+predicate or statement in the selected blocks fails extraction.
+`weight_columns` proves which calls need column data when these blocks
+run. `local_weight_columns` proves agreement for a non-distributed weight.
+The enclosing branches and input bindings are assumptions of these lemmas.
+
+For code that calls helpers or mutates tensors, `explore` runs the checkout
+with Boolean stand-ins. It records each flag's first truth test, then
+replays the other branch with the same earlier choices. Unread flags stay
+free. For example, an uncast FP8 weight can carry
+`if c.w32 then .fp32 else .bf16` as its logical dtype without splitting
+execution. Testing whether a cast aliases its input can force a split.
+The extractor orders the resulting decisions by axis, merges identical
+branches and emits a Lean expression for each field.
+
+This assumes deterministic replay with fresh operands. Flags must be
+observed by truth tests or supported comparisons. Python identity tests
+such as `flag is True` and type inspection can bypass the tracer. To check
+the decision trees against ordinary Python Booleans for all assignments,
+run the optional exhaustive comparison after changing the extractor or
+the source fragments. It also checks the symbolic dtype expressions.
+
+```bash
+TE_LEAN_CHECK_EXTRACTION=1 bash qa/L0_lean/test.sh
+```
+
+The normal run still enumerates categorical choices such as recipe and
+parallel mode. When a path reads every flag, the worst case is exponential.
+The proof trusts extraction in both modes.
+
 ## Fake and real metadata
 
 [metadata.py](metadata.py) runs the checkout's forward, context setup and
@@ -78,8 +113,10 @@ dtype, format family, quantizer role and ordered inner buffers. Fresh native buf
 dense on the input device. Their strides follow from the shape. Aliases
 refer to the original object. GPU tests compare actual strides.
 
-The eight products below give 271,776 cases. The axes in `metadata.py`
-are authoritative. Profiles can overlap and include unreachable cases.
+The eight products below describe 271,776 configurations. One execution
+can represent many configurations. The script prints separate path counts
+for fake and real. The axes in `metadata.py` are authoritative. Profiles
+can overlap and include unreachable cases.
 
 | Profile | Cases | Coverage |
 | --- | ---: | --- |
@@ -144,8 +181,8 @@ fake backward, GEMM wrapper, gradient queue and selected routing statements
 on [abstract tensors](abstract.py). The `DW` projection probes the enabled
 store with an empty queue or two distinct jobs and a trainable or frozen
 weight. It records failure, FIFO consumption and hook dispatch. The extractor
-enumerates separate sets of flags for weight, bias, input gradient and
-cache access, then emits
+traces separate decisions for weight, bias, input gradient and cache access
+and emits
 `Decisions.lean` in a temporary directory. Missing or ambiguous source
 matches fail extraction. Lean checks the generated decisions against the
 handwritten specifications. No generated table is checked in.

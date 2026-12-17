@@ -6,12 +6,15 @@
 
 import contextlib
 import itertools
+import math
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace as NS
 
 import blocks
 from abstract import B, F, Tensor, discard, load, make_env
+from symbolic import Flag, explore, render
 
 MODE = ("single", "column", "row", "colSP", "rowSP", "vector")
 RECIPE = ("plain", "current", "dequant", "high")
@@ -101,6 +104,40 @@ REPLAY_MP = dict(
 )
 
 
+class Precision:
+    """Keep the incoming dtype symbolic until Python tests it, e.g. for an alias."""
+
+    def __init__(self, flag, activation):
+        self.flag = flag
+        self.activation = activation
+
+    def __eq__(self, other):
+        if self is other:
+            return True
+        return (F if self.flag else self.activation) == other
+
+
+def precision(flag, activation):
+    if activation != F and isinstance(flag, Flag):
+        return Precision(flag, activation)
+    return F if activation == F or flag else activation
+
+
+def dtype_code(dtype):
+    if isinstance(dtype, Precision):
+        return f"(if c.{dtype.flag.key} then .fp32 else .{dtype.activation})"
+    return "." + dtype
+
+
+def resolve_dtype(slot, bits):
+    def choose(match):
+        return match[2] if bits[match[1]] else match[3]
+
+    result = re.sub(r"\(if c\.(\w+) then (\.\w+) else (\.\w+)\)", choose, slot)
+    assert "c." not in result, result
+    return result
+
+
 class Dim(str):
     def __rmul__(self, value):
         assert value == 1
@@ -181,19 +218,22 @@ def slot(env, t, alias=None):
         if not t.is_quantized:
             leaf = parts["data"]
             assert (leaf.shape, leaf.dtype, leaf.device) == (t.shape, t.dtype, t.device)
-            return f".plain (dense {shape}) .{t.dtype} d.device"
+            return f".plain (dense {shape}) {dtype_code(t.dtype)} d.device"
         quantizer = t.quantizer
     elif isinstance(t, env["QuantizedTensorStorage"]):
         quantizer = t._quantizer
         parts = {k: v for k, _ in t._INNER_TENSORS if (v := getattr(t, k)) is not None}
     else:
-        return f".plain (dense {shape}) .{t.dtype} d.device"
+        return f".plain (dense {shape}) {dtype_code(t.dtype)} d.device"
     assert all(v.device == t.device for v in parts.values())
     inner = ", ".join(
         f"⟨.{name[1:]}, dense {shape_code(v.shape)}, .{v.dtype}, d.device⟩"
         for name, v in parts.items()
     )
-    return f".quantized {shape} .{t.dtype} d.device .{quantizer.kind} .{quantizer.role} [{inner}]"
+    return (
+        f".quantized {shape} {dtype_code(t.dtype)} d.device"
+        f" .{quantizer.kind} .{quantizer.role} [{inner}]"
+    )
 
 
 def guard_reasons(env, args):
@@ -259,8 +299,8 @@ def run(
         return blocks.quantizer(env, recipe, role)
 
     k, n, s, g = map(Dim, ("d.k", "d.n", "d.s", "d.g"))
-    x = Tensor((k,) if mode == "vector" else (s, MID, k), F if x32 else dtype)
-    w = Tensor((n, k), F if w32 else dtype)
+    x = Tensor((k,) if mode == "vector" else (s, MID, k), precision(x32, dtype))
+    w = Tensor((n, k), precision(w32, dtype))
     p = TP("d.p") if mode not in ("single", "vector") else 1
     if overlap:
         buffers = dict(
@@ -484,8 +524,10 @@ def setup():
 
 
 def profile(env, name, axes, replay=False):
-    cases = list(itertools.product(*axes.values()))
-    print("Linear metadata", name, len(cases), "configurations", flush=True)
+    flags = [k for k, v in axes.items() if v == (False, True)]
+    fixed = {k: v for k, v in axes.items() if k not in flags}
+    cases = list(itertools.product(*fixed.values()))
+    print("Linear metadata", name, math.prod(map(len, axes.values())), "configurations", flush=True)
     chunks = ["namespace " + name]
     for axis, vals in axes.items():
         if len(vals) > 1 and isinstance(vals[0], str):
@@ -513,22 +555,31 @@ def profile(env, name, axes, replay=False):
             return value
         if value not in values:
             ref = f"buffer{len(values)}"
-            chunks.append(f"def {ref} (d : Dims) : Slot := {value}")
-            values[value] = ref + " d"
+            param = " (c : Config)" if "c." in value else ""
+            chunks.append(f"def {ref}{param} (d : Dims) : Slot := {value}")
+            values[value] = ref + (" c d" if param else " d")
         return values[value]
 
     for side in ("real", "fake"):
         data = []
+        paths = 0
         for cfg in cases:
             try:
-                row = observe(env, side, dict(zip(axes, cfg)), replay)
-                data.append(tuple(map(sys.intern, row)))
+                args = dict(zip(fixed, cfg, strict=True))
+
+                def trace(bits):
+                    return map(sys.intern, observe(env, side, {**args, **bits}, replay))
+
+                row, count = explore(flags, trace, resolve_dtype)
+                paths += count
+                data.append(row)
             except Exception:
                 print("failed", side, cfg)
                 raise
+        print(side, paths, "paths")
         for field, column in zip(fields, zip(*data, strict=True), strict=True):
-            expr = compress([intern(v) for v in column], list(axes.items()))
-            c = "c" if "c." in expr else "_c"
+            expr = compress([render(v, intern) for v in column], list(fixed.items()))
+            c = "c" if "c." in expr or " c d" in expr else "_c"
             d = "d" if "d." in expr or "buffer" in expr else "_d"
             expr = expr.replace(" (if ", "\n    (if ").replace(" then .", " then\n      .")
             chunks.append(
@@ -544,7 +595,7 @@ def profile(env, name, axes, replay=False):
             for cfg, real, fake in zip(cases, reference, data, strict=True):
                 if real != fake:
                     if not mismatches:
-                        print("First metadata mismatch", dict(zip(axes, cfg)))
+                        print("First metadata mismatch", dict(zip(fixed, cfg)))
                         for field, a, b in zip(fields, real, fake, strict=True):
                             if a != b:
                                 print(field, "real", a, "fake", b)

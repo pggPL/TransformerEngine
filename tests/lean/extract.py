@@ -12,6 +12,7 @@ from types import SimpleNamespace as NS
 
 import abstract as e
 from delayed_grad import checked_accumulate
+from symbolic import Branch, boolean, explore, updates
 
 
 if not __debug__:
@@ -148,7 +149,7 @@ env["materialize_weight_for_backward"] = lambda w: [w]
 
 
 def backward(c):
-    get = lambda key: getattr(c, key, False)
+    get = lambda key: bool(getattr(c, key, False))
     weight, x = mat(), mat()
     weight.dist = get("dist")
     weight.overwrite_main_grad = get("overwrite")
@@ -184,7 +185,7 @@ def backward(c):
         bias=internal,
         is_grad_enabled=True,
         activation_dtype=e.B,
-        weight_requires_grad=c.dw,
+        weight_requires_grad=get("dw"),
         input_requires_grad=get("dx"),
         bias_requires_grad=internal is not None and bias.requires_grad,
         debug=get("debug"),
@@ -263,7 +264,7 @@ def backward(c):
     pending = store.enabled and not store.context.empty()
     weight_parts = [mat(), mat()] if get("split") else [weight]
     bias_parts = [Tensor((8,), e.B), Tensor((8,), e.B)] if get("split") else [bias]
-    for parts, active in ((weight_parts, c.dw), (bias_parts, get("trainB"))):
+    for parts, active in ((weight_parts, get("dw")), (bias_parts, get("trainB"))):
         for p in parts:
             p.requires_grad = active
             if get("split"):
@@ -291,8 +292,8 @@ def backward(c):
         for parts in (weight_parts, bias_parts):
             assert len({(p.grad is None, hasattr(p.grad, "added")) for p in parts}) == 1
     assert len(calls) <= 1
-    assert before == int(c.dw and not get("delay"))
-    assert pending == (c.dw and get("delay"))
+    assert before == int(get("dw") and not get("delay"))
+    assert pending == (get("dw") and get("delay"))
     kw = calls[0] if calls else {}
     out = kw.get("out")
     result = dict(
@@ -353,7 +354,7 @@ def backward_dw(c):
             raise
         return dict(failed=True, popped=False, hooked=False)
     assert events in ([], ["hook"], [0], [0, "hook"]), events
-    assert store.context.qsize() == 2 * c.queued - (0 in events)
+    assert store.context.qsize() == 2 * bool(c.queued) - (0 in events)
     return dict(failed=False, popped=0 in events, hooked="hook" in events)
 
 
@@ -406,7 +407,10 @@ def dispatch(c):
         warn_compile_eager_fallback=e.discard,
         LinearFwdArgs=lambda **kw: NS(compile_unsupported_reason=lambda: late(fwd_args(**kw))),
     )
-    quantizers = (object() if c.unregistered else None,) + (None,) * 5
+
+    def quantizers(*args):
+        return (object() if c.unregistered else None,) + (None,) * 5
+
     module = NS(
         is_debug_iter=lambda: c.debug,
         _compile_eager_fallback_reason=early,
@@ -414,8 +418,8 @@ def dispatch(c):
         prepare_forward=lambda x, **kw: x,
         end_forward=e.discard,
         _get_weight_and_bias_tensors=lambda: (NS(requires_grad=True), None),
-        _get_quantizers=lambda *args: quantizers,
-        _get_debug_quantizers=lambda *args: quantizers,
+        _get_quantizers=quantizers,
+        _get_debug_quantizers=quantizers,
         no_debug_features_active=lambda _: False,
         activation_dtype=e.B,
         wgrad_store=env["WeightGradStore"](c.delay),
@@ -497,14 +501,79 @@ def dx_route(c):
     return dict(inGemm=fused is not None, after=ns["dgrad"] is not d)
 
 
-def expr(keys, values):
-    if all(v == values[0] for v in values):
-        return str(values[0]).lower()
-    h = len(values) // 2
-    low, high = expr(keys[1:], values[:h]), expr(keys[1:], values[h:])
-    if low == high:
-        return low
-    x = "c." + keys[0]
+def column_policy():
+    """Translate the two weight-quantizer configuration blocks once each."""
+    cache_call = one(
+        k.value
+        for k in assignment(forward, "fwd_args").value.keywords
+        if k.arg == "cache_for_recompute"
+    )
+    assert (
+        ast.unparse(cache_call) == "_cache_for_recompute(cache_name is not None, is_grad_enabled)"
+    )
+    (ret,) = function("_cache_for_recompute").body
+    assert isinstance(ret, ast.Return)
+    cache_expr = boolean(
+        ret.value,
+        {
+            "cache_weight": "c.cache",
+            "is_grad_enabled": "c.gradOn",
+            "is_fp8_activation_recompute_enabled()": "c.region",
+            "in_fp8_activation_recompute_phase()": "c.replay",
+        },
+    )
+    fields = "gradOn dx cache region replay override fsdp dist".split()
+    lines = [
+        "structure Columns where",
+        *(f"  {field} : Bool" for field in fields),
+        "",
+        f"def Columns.forReplay (c : Columns) : Bool := {cache_expr}",
+    ]
+    for side, fn in (("real", fwd), ("fake", function("_linear_forward_fake"))):
+        block = one(
+            node
+            for node in ast.walk(fn)
+            if isinstance(node, ast.If)
+            and any(
+                isinstance(s, ast.Expr)
+                and isinstance(s.value, ast.Call)
+                and ast.unparse(s.value.func) == "weight_quantizer.set_usage"
+                for s in node.body
+            )
+        )
+        *body, call = block.body
+        assert (
+            ast.unparse(call)
+            == "weight_quantizer.set_usage(rowwise=True, columnwise=columnwise_usage)"
+        )
+        inputs = {
+            "args.input_requires_grad": "c.dx",
+            "args.cache_for_recompute": "c.forReplay",
+            "args.is_grad_enabled": "c.gradOn",
+            "args.is_fsdp2": "c.fsdp",
+            "args.backward_override is not None": "c.override",
+            "is_distributed_weight(args.weight)": "c.dist",
+        }
+        local = ["is_grad_enabled"]
+        if side == "real":
+            local += ["is_fsdp2", "is_dist_weight"]
+            assert (
+                ast.unparse(assignment(fn, "backward_override").value) == "args.backward_override"
+            )
+            inputs["backward_override is not None"] = "c.override"
+        for key in local:
+            inputs[key] = boolean(assignment(fn, key).value, inputs)
+        expr = updates(body, "columnwise_usage", inputs)
+        lines.append(f"def Columns.{side} (c : Columns) : Bool := {expr}")
+    return "\n".join(lines)
+
+
+def expr(term):
+    if not isinstance(term, Branch):
+        assert type(term) is bool
+        return str(term).lower()
+    low, high = expr(term.low), expr(term.high)
+    x = "c." + term.key
     if low == "false":
         return x if high == "true" else f"({x} && {high})"
     if high == "false":
@@ -518,14 +587,17 @@ def expr(keys, values):
 
 def table(name, axes, fields, run):
     keys = axes.split()
-    rows = [
-        run(NS(**dict(zip(keys, v)))) for v in itertools.product((False, True), repeat=len(keys))
-    ]
-    print(name, len(rows), "assignments")
+
+    def trace(flags):
+        result = run(NS(**flags))
+        return [result[field] for field in fields.split()]
+
+    terms, count = explore(keys, trace)
+    expressions = [expr(term) for term in terms]
+    print(name, count, "paths for", 2 ** len(keys), "assignments")
     body = [f"structure {name} where"] + [f"  {k} : Bool" for k in keys]
     body += ["  deriving Inhabited", "", f"namespace {name}"]
-    for field in fields.split():
-        result = expr(keys, [row[field] for row in rows])
+    for field, result in zip(fields.split(), expressions, strict=True):
         arg = "c" if "c." in result else "_c"
         body.append(f"def {field} ({arg} : {name}) : Bool := {result}")
     body += [f"end {name}"]
@@ -611,6 +683,7 @@ if __name__ == "__main__":
     check_splits()
     parts = [
         "import Std\n\nnamespace LinearState",
+        column_policy(),
         table(
             "W",
             "dw delay fuse dist consume fsdp marked overwrite gpuFlag known first split prior",
