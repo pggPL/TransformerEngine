@@ -20,10 +20,11 @@ src=$PWD
 cd "$work"
 python3 "$src/layouts.py"
 python3 "$src/extract.py"
+python3 "$src/values.py"
 python3 "$src/metadata.py"
 lean --version
 for module in Decisions Metadata ExtractedMeta Compile Policy LinearMath Queue Operator Runs \
-    Gradient Minibatch Rounding Complete Contracts ContractProofs; do
+    Gradient Values ExtractedValues ValueProofs Minibatch Rounding Complete Contracts ContractProofs; do
     lean -DwarningAsError=true -o "$module.olean" "$module.lean" | tee "$module.log"
     if grep -Eq 'sorryAx|ofReduceBool|ofReduceNat' "$module.log"; then
         exit 1

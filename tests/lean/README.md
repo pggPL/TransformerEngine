@@ -35,6 +35,50 @@ the checkout. Run it in an isolated environment without credentials.
   [Rounding.lean](Rounding.lean) bounds the accumulated error given local
   error bounds for the operations.
 
+## Values from the Python implementation
+
+[values.py](values.py) runs the checkout's `_linear_forward_impl`,
+`_linear_setup_ctx`, `_linear_backward_impl` and, when selected, `backward_dw`.
+The actual GEMM wrapper passes symbolic tensors to `tex.generic_gemm`.
+Their expressions record the operands, bias, extra input gradient and
+in-place writes. The extractor merges branches into `ExtractedValues.lean`.
+For example, zeroing the saved input just before a delayed weight GEMM
+changes the generated product to `t.nt 0 a.g` even though its shape is unchanged.
+
+[Values.lean](Values.lean) specifies the expected values independently.
+[ValueProofs.lean](ValueProofs.lean) checks five properties under `TexContracts`.
+
+- `values_correct` checks the output, delivered input, weight and bias gradients,
+  final `main_grad` and the workspace available for the next call.
+- `plain_refines` relates the unquantized result to `Joint.refStep`.
+- `plain_derivative` proves that the delivered gradients give the directional
+  derivative of the extracted unquantized forward paired with the incoming
+  gradients. It starts with zero `main_grad` and freezes unrequested directions.
+- `refresh_then_reuse` proves that a first FP8 microbatch refreshes the cache.
+  Reusing it on the next call agrees with rebuilding it when both weight
+  quantizations give the same matrix.
+- `main_grad_sum` covers any nonempty list of fused updates with a first
+  overwrite followed by additions. Each call finishes its own delayed work.
+  Only `main_grad` is threaded through this fold.
+
+The value trace uses two-dimensional local tensors with symbolic positive
+extents, BF16 activation and parameter types, and an initially empty queue
+and empty ordinary gradients. It models one unsplit weight, optional bias,
+a possible gradient from returning the input, and dense or Float8CurrentScaling
+operands on hardware supporting non-TN GEMMs. It varies the gradient requests,
+accumulation, overwrite, delay, microbatch markers, workspace presence, saving
+the original input and both backward overrides. The 15 flags include redundant
+and unreachable assignments. Use `TE_LEAN_CHECK_EXTRACTION=1` to compare the
+generated decisions with all 32,768 assignments.
+
+Quantizers denote arbitrary deterministic functions returning effective real
+matrices. The FP8 result specifies which operands enter each product and
+which gradient is reduced. It makes no claim about differentiating through
+quantization or hardware rounding. The trace starts at `LinearFwdArgs`
+and assumes saved tensors survive the autograd boundary, ordinary returned
+gradients reach trainable parameters once and hooks preserve values.
+The broader metadata profiles below have separate coverage.
+
 ## Function contracts
 
 Edit the preconditions and postconditions in [Contracts.lean](Contracts.lean).
