@@ -25,3 +25,24 @@ shared across interpretations. Detached views preserve storage metadata.
 The trace uses two source axes and three target axes. Broadcasting, type
 promotion, overlapping views, shape inference and alternate fusion passes
 are outside this check.
+
+## Public call and shape inference
+
+[check_admission.py](check_admission.py) runs `BasicOperation.forward`
+with a transient fuser stub. It extracts the fuser's argument-count guard
+and observes the shape arguments passed by the actual reshape methods.
+[ShapeOpsAdmission.lean](ShapeOpsAdmission.lean) checks arity, the
+existence and uniqueness of an inferred dimension, and the extra
+nonempty-argument requirements of the variadic calls. The native shape
+rule allows nonnegative axes, at most one −1, and equal element counts.
+Inference requires the product of the other axes to be nonzero.
+`public_step` connects admission for resolved shapes to the value proof.
+
+`scalar_failure_iff` identifies two failures even with compatible
+element counts. For `te.ops.Reshape(())` on a one-element vector,
+forward invokes `reshape()` without a shape. For `te.ops.Reshape((1,))`
+on a scalar requiring a gradient, backward makes the same call using the
+saved empty input shape. Both raise `TypeError`. The rank probes use
+empty and representative nonempty tuples, assuming that the same shape
+unpacking rule applies at every rank. Internal channel bindings are
+outside the public arity model.
