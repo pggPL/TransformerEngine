@@ -139,8 +139,8 @@ def packet(x, counts):
     )
 
 
-def transport(path, send, receive, height):
-    t = Dimension(71, "d.tokens")
+def transport(path, send, receive, height, probe=None):
+    t = Dimension(71 if probe is None else 1, "d.tokens")
     h = Dimension(height, "d.hidden")
     n = Dimension(384, "d.slots")
     k = Dimension(2, "d.topK")
@@ -287,21 +287,24 @@ def transport(path, send, receive, height):
     )
     assert none is None and tuple(seen) == (() if eager else tuple(ops))
     assert tuple(called) == (() if path == "fake" else tuple(ops))
+    if probe is not None:
+        return probe(env, dispatch_mod, combine_mod, dispatch, combine)
     return (
         f"⟨{packet(x,counts)}, {describe(w)}, {describe(y)}, {describe(dx)}, "
         f"{describe(dw)}, {packet(dy,counts)}, {str(a.is_scaled).lower()}, {str(a.eager).lower()}⟩"
     )
 
 
-lines = ["import MoETransportSpec", "", "namespace MoE.Transport", "open MoE.Check"]
-for path in ("real", "fake", "eager"):
-    lines.extend(
-        [
-            f"\ndef {path} (d : Dims) (send receive : Bool) : Exchange :=",
-            "  match send, receive with",
-        ]
-    )
-    for send, receive in product((False, True), repeat=2):
-        (result,) = {transport(path, send, receive, h) for h in (512, 1536)}
-        lines.append(f"  | {str(send).lower()}, {str(receive).lower()} => {result}")
-Path("ExtractedMoETransport.lean").write_text("\n".join(lines + ["", "end MoE.Transport", ""]))
+if __name__ == "__main__":
+    lines = ["import MoETransportSpec", "", "namespace MoE.Transport", "open MoE.Check"]
+    for path in ("real", "fake", "eager"):
+        lines.extend(
+            [
+                f"\ndef {path} (d : Dims) (send receive : Bool) : Exchange :=",
+                "  match send, receive with",
+            ]
+        )
+        for send, receive in product((False, True), repeat=2):
+            (result,) = {transport(path, send, receive, h) for h in (512, 1536)}
+            lines.append(f"  | {str(send).lower()}, {str(receive).lower()} => {result}")
+    Path("ExtractedMoETransport.lean").write_text("\n".join(lines + ["", "end MoE.Transport", ""]))
