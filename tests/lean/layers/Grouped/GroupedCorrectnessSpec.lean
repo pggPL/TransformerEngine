@@ -19,12 +19,13 @@ structure Flags where
   save : Bool
 
 structure Dims where
-  sizes : Fin 3 → Nat
+  e : Nat
+  sizes : Fin e → Nat
   k : Nat
   n : Nat
   dev : Nat
 
-def Dims.rows (d : Dims) := d.sizes 0 + d.sizes 1 + d.sizes 2
+def Dims.rows (d : Dims) := (List.ofFn d.sizes).sum
 
 inductive Storage where
   | plainBF16 | groupedBF16 | int64

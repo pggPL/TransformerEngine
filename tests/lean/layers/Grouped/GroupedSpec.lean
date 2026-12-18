@@ -19,16 +19,16 @@ structure Config where
   save : Bool
   grouped : Bool
 
-structure Params (Y W : Type) where
-  weight : Fin 3 → W
-  bias : Fin 3 → Y
-  main : Fin 3 → W
-  old : Fin 3 → W
+structure Params (e : Nat) (Y W : Type) where
+  weight : Fin e → W
+  bias : Fin e → Y
+  main : Fin e → W
+  old : Fin e → W
 
-structure Packed (X Y W : Type) extends Params Y W where
+structure Packed (e : Nat) (X Y W : Type) extends Params e Y W where
   x : List X
   g : List Y
-  sizes : Fin 3 → Nat
+  sizes : Fin e → Nat
 
 structure Kernels (X Y W : Type) where
   fwd : W → List X → Option Y → List Y
@@ -48,10 +48,12 @@ structure Result (X Y W : Type) where
   main : List W
   grad : List (Option W)
 
-variable {X Y W A : Type}
+variable {e : Nat} {X Y W A : Type}
 
-def cut (p : Packed X Y W) (xs : List A) (i : Fin 3) : List A :=
-  let offset := if i = 0 then 0 else if i = 1 then p.sizes 0 else p.sizes 0 + p.sizes 1
+def cat (xs : Fin e → List A) := (List.ofFn xs).flatten
+
+def cut (p : Packed e X Y W) (xs : List A) (i : Fin e) : List A :=
+  let offset := ((List.ofFn p.sizes).take i.val).sum
   (xs.drop offset).take (p.sizes i)
 
 end TEGrouped

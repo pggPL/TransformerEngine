@@ -6,7 +6,9 @@
 
 import functools
 import itertools
+import math
 import queue
+import re
 import weakref
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -29,6 +31,12 @@ class Buffer:
     def __init__(self, shape=(0,), term=None):
         self.shape = shape
         self.term = term
+
+    def is_contiguous(self):
+        return True
+
+    def numel(self):
+        return math.prod(self.shape)
 
     def size(self, dim=None):
         return self.shape if dim is None else self.shape[dim]
@@ -83,7 +91,7 @@ class Stack(Buffer):
         return self.slices[i]
 
     def view(self, *shape):
-        assert shape in ((-1,), self.shape)
+        assert shape in ((-1,), self.shape, (self.shape,))
         return self
 
     reshape = view
@@ -248,7 +256,8 @@ class Base:
     def register_parameter(self, name, value, **kwargs):
         if value is not None:
             if name[-1].isdigit():
-                value.term = f"(p.{name[:-1]} {name[-1]})"
+                kind, index = re.fullmatch(r"(weight|bias)(\d+)", name).groups()
+                value.term = f"(p.{kind} {index})"
             value.requires_grad = True
         setattr(self, name, value)
 
@@ -361,33 +370,50 @@ def gradients(weights, single_w):
     return dict(main=items(t.term for t in main), grad=items(map(option, grad)))
 
 
-def run(env, c, microbatch, single_w, single_b):
+def run(
+    env,
+    c,
+    microbatch,
+    single_w,
+    single_b,
+    *,
+    train=None,
+    prefer=None,
+    mode=None,
+    tp=1,
+    sp=False,
+    buffers=None,
+):
     ctx = NS()
     ctx.save_for_backward = lambda *ts: setattr(ctx, "saved", ts)
     fn = env["_GroupedLinear"]
     fn.apply = lambda *args: fn.forward(ctx, *args)
     layer = env["GroupedLinear"](
         N,
-        K,
-        M,
+        K * (tp if mode == "row" else 1),
+        M * (tp if mode == "column" else 1),
         bias=c.bias,
+        parallel_mode=mode,
+        tp_size=tp,
+        sequence_parallel=sp,
         return_bias=c.ret,
         params_dtype=B,
-        use_grouped_tensor=c.grouped,
+        use_grouped_tensor=c.grouped if prefer is None else prefer,
         single_grouped_weight=single_w,
         single_grouped_bias=single_b,
         save_original_input=c.save,
         fuse_wgrad_accumulation=c.fuse,
         delay_wgrad_compute=c.delay,
     )
+    assert (layer.in_features, layer.out_features, layer.sequence_parallel) == (K, M, tp > 1 and sp)
     weights = [layer.weight] if single_w else [getattr(layer, f"weight{i}") for i in range(N)]
 
     def initial(name):
         ts = [Buffer((M, K), f"(p.{name} {i})") for i in range(N)]
         return [Stack(ts)] if single_w else ts
 
-    for w, main, old in zip(weights, initial("main"), initial("old")):
-        w.requires_grad = c.dw
+    for idx, (w, main, old) in enumerate(zip(weights, initial("main"), initial("old"))):
+        w.requires_grad = train[idx] if train is not None else c.dw
         w.overwrite_main_grad = c.overwrite
         w.main_grad = main
         w.grad = old if c.prior else None
@@ -398,7 +424,7 @@ def run(env, c, microbatch, single_w, single_b):
     sizes.device = NS(type="gpu")
     sizes.dtype = "int64"
     sizes.tolist = lambda: list(SIZES)
-    result = layer.forward(x, sizes, microbatch)
+    result = layer.forward(x, sizes, microbatch, **(buffers or {}))
     assert ctx.use_grouped_tensor_path == c.grouped
     returned = "none"
     if isinstance(result, tuple):
@@ -414,6 +440,14 @@ def run(env, c, microbatch, single_w, single_b):
         returned = f"(some {items(option(b) if c.bias else 'none' for b in biases)})"
     assert result.shape == (sum(SIZES), M)
     dx, placeholder, *params = fn.backward(ctx, Buffer(result.shape, "p.g"), None)
+    if buffers:
+        if buffers["out"] is not None:
+            assert buffers["out"] is result
+        if buffers["dgrad_out"] is not None:
+            if c.dx:
+                assert dx is buffers["dgrad_out"]
+            else:
+                assert buffers["dgrad_out"].term is None
     assert placeholder is None
     dw = unpack(params[: len(weights)], single_w)
     db = params[len(weights) :]
@@ -449,6 +483,41 @@ def branch(values, flags):
     return lo if lo == hi else f"(if c.{flags[0]} then {hi} else {lo})"
 
 
+def normalize(field, value):
+    if field == "queued" or value in ("none", "[]"):
+        return value
+    wrapper = value.startswith("(some ")
+    if wrapper:
+        value = value[6:-1]
+    batch = field in ("y", "dx")
+    left, right, sep = ("(", ")", " ++ ") if batch else ("[", "]", ", ")
+    assert value.startswith(left) and value.endswith(right)
+    terms = value[1:-1].split(sep)
+    assert len(terms) == N
+    schemas = [term.replace(f" {i})", " i)") for i, term in enumerate(terms)]
+    assert len(set(schemas)) == 1 and not re.search(r" \d+\)", schemas[0]), terms
+    constructor = "cat" if batch else "List.ofFn"
+    var = "_" if schemas[0] == "none" else "i"
+    result = f"({constructor} fun {var} : Fin e => {schemas[0]})"
+    return f"(some {result})" if wrapper else result
+
+
+def normalized(trace):
+    return {k: normalize(k, v) for k, v in trace.items()}
+
+
+def other_counts(env, results):
+    global N, SIZES
+    for sizes in [(128,), (0, 256), (256, 128, 0, 128), (128,) * 12]:
+        N, SIZES = len(sizes), sizes
+        for index, bits in enumerate(itertools.product((False, True), repeat=len(FLAGS))):
+            c = NS(**dict(zip(FLAGS, bits)))
+            if (c.prior or c.overwrite or c.save) and not c.dw:
+                continue
+            trace = run(env, c, c.first, c.grouped and c.prior, c.grouped and c.bias and c.save)
+            assert normalized(trace) == results[index], (sizes, bits)
+
+
 def main():
     env = setup()
     results = []
@@ -466,7 +535,8 @@ def main():
             if result is None:
                 result = trace
             assert result == trace, (bits, first, sw, sb)
-        results.append(result)
+        results.append(normalized(result))
+    other_counts(env, results)
     lines = [
         "-- Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.",
         "--",
@@ -476,8 +546,8 @@ def main():
         "",
         "namespace TEGrouped",
         "",
-        "def python {X Y W : Type} [Add W] (k : Kernels X Y W) (c : Config)",
-        "    (p : Packed X Y W) : Result X Y W where",
+        "def python {e : Nat} {X Y W : Type} [Add W] (k : Kernels X Y W) (c : Config)",
+        "    (p : Packed e X Y W) : Result X Y W where",
     ]
     for field in results[0]:
         term = branch([result[field] for result in results], FLAGS)

@@ -13,7 +13,7 @@ noncomputable section
 abbrev V (n : Nat) := Fin n → ℝ
 abbrev W (n k : Nat) := TELinear.Mat n k
 
-variable {n k : Nat}
+variable {e n k : Nat}
 
 def exactRows : Linear (V k) (V n) (W n k) where
   mul w x j := ∑ l, x l * w j l
@@ -65,24 +65,23 @@ private theorem batch (bias : Bool) (x u : List (V k)) (g : List (V n))
         · rfl
         · cases bias <;> simp [pair, dot, TELinear.pair, add_mul, Finset.sum_add_distrib] <;> ring
 
-abbrev P (n k : Nat) := Params (V n) (W n k)
-abbrev Rows (k : Nat) := Fin 3 → List (V k)
+abbrev P (e n k : Nat) := Params e (V n) (W n k)
+abbrev Rows (e k : Nat) := Fin e → List (V k)
 abbrev O (n k : Nat) := Result (V k) (V n) (W n k)
 abbrev Ops (n k : Nat) := Kernels (V k) (V n) (W n k)
 
-def element {A : Type} [Zero A] (l : List (Option A)) (i : Fin 3) :=
+def element {A : Type} [Zero A] (l : List (Option A)) (i : Fin e) :=
   ((l[i.val]?).join).getD 0
 
-private theorem indexed {A : Type} [Zero A] (f : Fin 3 → A) (i : Fin 3) :
-    element ([0, 1, 2].map fun j => some (f j)) i = f i := by
-  have h : i = 0 ∨ i = 1 ∨ i = 2 := by omega
-  rcases h with rfl | rfl | rfl <;> rfl
+private theorem indexed {A : Type} [Zero A] (f : Fin e → A) (i : Fin e) :
+    element (List.ofFn fun j : Fin e => some (f j)) i = f i := by
+  simp [element, i.isLt]
 
-def loss (p : P n k) (x : Rows k) (g : Rows n) (h : Fin 3 → V n) (i : Fin 3) (o : O n k) :=
+def loss (p : P e n k) (x : Rows e k) (g : Rows e n) (h : Fin e → V n) (i : Fin e) (o : O n k) :=
   pair (g i) (cut (pack p x g) o.y i) + dot (h i) (element (o.returned.getD []) i)
 
-def slope (c : Config) (p : P n k) (x u : Rows k) (g : Rows n) (h : Fin 3 → V n)
-    (v : Fin 3 → W n k) (z : Fin 3 → V n) (i : Fin 3) (o : O n k) :=
+def slope (c : Config) (p : P e n k) (x u : Rows e k) (g : Rows e n) (h : Fin e → V n)
+    (v : Fin e → W n k) (z : Fin e → V n) (i : Fin e) (o : O n k) :=
   pair (cut (pack p x g) (o.dx.getD []) i) (u i) +
   TELinear.pair (element (delivered c.fuse o) i) (v i) +
   dot (element (biasDelivery o h) i) (z i)
@@ -90,8 +89,8 @@ def slope (c : Config) (p : P n k) (x u : Rows k) (g : Rows n) (h : Fin 3 → V 
 variable {ops : Ops n k} (hk : Contract ops exactRows)
 
 include hk in
-private theorem loss_eq (c : Config) (p : P n k) (x : Rows k) (g : Rows n)
-    (h : Fin 3 → V n) (i : Fin 3) (hg : ∀ j, (x j).length = (g j).length) :
+private theorem loss_eq (c : Config) (p : P e n k) (x : Rows e k) (g : Rows e n)
+    (h : Fin e → V n) (i : Fin e) (hg : ∀ j, (x j).length = (g j).length) :
     loss p x g h i (python ops c (pack p x g)) =
       pair (g i) ((x i).map (affine (c.bias && !c.ret) (p.weight i) (p.bias i))) +
       (if c.bias && c.ret then dot (h i) (p.bias i) else 0) := by
@@ -105,14 +104,22 @@ private theorem loss_eq (c : Config) (p : P n k) (x : Rows k) (g : Rows n)
     simp only [reference, hb, hr, Bool.false_eq_true, Bool.false_and, Bool.true_and,
       ↓reduceIte, Option.getD_some, Option.getD_none]
   all_goals first | rw [indexed] | simp [element, dot]
-  have hi : i = 0 ∨ i = 1 ∨ i = 2 := by omega
-  rcases hi with rfl | rfl | rfl <;> simp
+
+private theorem frozen_pair (a : List (V k)) (m : Nat) :
+    pair a (List.replicate m 0) = 0 := by
+  induction a generalizing m with
+  | nil => simp [pair]
+  | cons x xs ih =>
+    cases m <;> simp [pair, List.replicate_succ, dot] at ih ⊢
+    apply ih
 
 include hk in
-private theorem slope_eq (c : Config) (p : P n k) (x u : Rows k) (g : Rows n)
-    (h : Fin 3 → V n) (v : Fin 3 → W n k) (z : Fin 3 → V n) (i : Fin 3)
+private theorem slope_eq (c : Config) (p : P e n k) (x u : Rows e k) (g : Rows e n)
+    (h : Fin e → V n) (v : Fin e → W n k) (z : Fin e → V n) (i : Fin e)
     (hg : ∀ j, (x j).length = (g j).length)
-    (dx : c.dx = true) (dw : c.dw = true) (first : c.first = true) (fresh : c.prior = false) :
+    (dx : c.dx = false → ∀ i, u i = List.replicate (x i).length 0)
+    (dw : c.dw = false → ∀ i, v i = 0)
+    (first : (c.first || c.overwrite) = false → ∀ i, p.main i = 0) (fresh : c.prior = false) :
     slope c p x u g h v z i (python ops c (pack p x g)) =
       pair ((g i).map (exactRows.adj (p.weight i))) (u i) +
       TELinear.pair ((g i).zipWith exactRows.outer (x i)).sum (v i) +
@@ -122,22 +129,30 @@ private theorem slope_eq (c : Config) (p : P n k) (x u : Rows k) (g : Rows n)
   refine congrArg₂ (· + ·) (congrArg₂ (· + ·) ?_ ?_) ?_
   · have hd := cut_cat (pack p x g) (fun j => (g j).map (exactRows.adj (p.weight j)))
       (by intro j; simpa [pack] using hg j) i
-    simp only [reference, dx, ↓reduceIte, Option.getD_some, hd]
-  · cases c.fuse <;> simp only [dw, first, fresh, Bool.true_or, Bool.true_and,
-      Bool.false_and, Bool.false_eq_true, ↓reduceIte, accumulate, indexed]
+    cases hdx : c.dx
+    · simp [dx hdx, frozen_pair]
+    · simp only [reference, hdx, ↓reduceIte, Option.getD_some, hd]
+  · cases hdw : c.dw
+    · simp [dw hdw, TELinear.pair]
+    · cases c.fuse <;> cases hf : c.first || c.overwrite <;>
+        simp only [fresh, Bool.true_and, Bool.false_and, Bool.false_eq_true,
+          ↓reduceIte, accumulate, indexed]
+      rw [first hf i, zero_add]
   · cases c.bias <;> simp only [Bool.false_eq_true, ↓reduceIte, indexed]
     simp [element, dot]
 
-def move (p : P n k) (v : Fin 3 → W n k) (z : Fin 3 → V n) (t : ℝ) : P n k :=
+def move (p : P e n k) (v : Fin e → W n k) (z : Fin e → V n) (t : ℝ) : P e n k :=
   { p with
     weight := fun i => shift t (p.weight i) (v i)
     bias := fun i => shift t (p.bias i) (z i) }
 
 include hk in
-theorem layer_derivative (c : Config) (p : P n k) (x u : Rows k) (g : Rows n)
-    (h : Fin 3 → V n) (v : Fin 3 → W n k) (z : Fin 3 → V n)
+theorem layer_derivative (c : Config) (p : P e n k) (x u : Rows e k) (g : Rows e n)
+    (h : Fin e → V n) (v : Fin e → W n k) (z : Fin e → V n)
     (hu : ∀ j, (x j).length = (u j).length) (hg : ∀ j, (x j).length = (g j).length)
-    (dx : c.dx = true) (dw : c.dw = true) (first : c.first = true) (fresh : c.prior = false) :
+    (dx : c.dx = false → ∀ i, u i = List.replicate (x i).length 0)
+    (dw : c.dw = false → ∀ i, v i = 0)
+    (first : (c.first || c.overwrite) = false → ∀ i, p.main i = 0) (fresh : c.prior = false) :
     HasDerivAt (fun t =>
       let a := move p v z t
       let rows := fun j => shiftRows t (x j) (u j)
@@ -160,22 +175,22 @@ theorem layer_derivative (c : Config) (p : P n k) (x u : Rows k) (g : Rows n)
   cases hb : c.bias <;> cases hr : c.ret <;>
     first | simpa [hb, hr] using main | simpa [hb, hr] using main.fun_add returned
 
-structure Batch (n k : Nat) where
-  x : Rows k
-  g : Rows n
+structure Batch (e n k : Nat) where
+  x : Rows e k
+  g : Rows e n
   aligned : ∀ i, (x i).length = (g i).length
 
-def Batch.update (a : Batch n k) (i : Fin 3) : W n k :=
+def Batch.update (a : Batch e n k) (i : Fin e) : W n k :=
   ((a.g i).zipWith exactRows.outer (a.x i)).sum
 
-def fusedStep (kerns : Ops n k) (c : Config) (first : Bool) (p : P n k) (a : Batch n k) :=
+def fusedStep (kerns : Ops n k) (c : Config) (first : Bool) (p : P e n k) (a : Batch e n k) :=
   let cfg := { c with dw := true, fuse := true, first, overwrite := false }
   let o := python kerns cfg (pack p a.x a.g)
   { p with main := element (delivered true o) }
 
 include hk in
-private theorem fused_value (c : Config) (first : Bool) (p : P n k)
-    (a : Batch n k) (i : Fin 3) :
+private theorem fused_value (c : Config) (first : Bool) (p : P e n k)
+    (a : Batch e n k) (i : Fin e) :
     (fusedStep ops c first p a).main i =
       if first then a.update i else p.main i + a.update i := by
   let cfg := { c with dw := true, fuse := true, first, overwrite := false }
@@ -185,11 +200,11 @@ private theorem fused_value (c : Config) (first : Bool) (p : P n k)
     Bool.false_eq_true, accumulate, indexed, Batch.update]
 
 include hk in
-theorem main_grad_sum (c : Config) (p : P n k) (a : Batch n k) (rest : List (Batch n k))
-    (i : Fin 3) :
+theorem main_grad_sum (c : Config) (p : P e n k) (a : Batch e n k) (rest : List (Batch e n k))
+    (i : Fin e) :
     (rest.foldl (fusedStep ops c false) (fusedStep ops c true p a)).main i =
       ((a :: rest).map fun b => b.update i).sum := by
-  have fold (bs : List (Batch n k)) (q : P n k) :
+  have fold (bs : List (Batch e n k)) (q : P e n k) :
       (bs.foldl (fusedStep ops c false) q).main i =
         q.main i + (bs.map fun b => b.update i).sum := by
     induction bs generalizing q with
@@ -213,26 +228,26 @@ def expected (d : Dims) (c : Flags) : Report :=
   let b := plain [d.n]
   let oneW := c.grouped && c.sw
   let oneB := c.grouped && c.sb && c.bias
-  let missing := List.replicate 3 Slot.absent
-  let slices := ([0, 1, 2] : List (Fin 3)).map fun i => plain [d.sizes i, d.k]
+  let missing := List.replicate d.e Slot.absent
+  let slices := List.ofFn fun i : Fin d.e => plain [d.sizes i, d.k]
   let weightSlots := fun active : Bool =>
-    if oneW then [if active then plain [3, d.n, d.k] else .absent]
-    else List.replicate 3 (if active then w else .absent)
-  let biasSlots := List.replicate 3 b
+    if oneW then [if active then plain [d.e, d.n, d.k] else .absent]
+    else List.replicate d.e (if active then w else .absent)
+  let biasSlots := List.replicate d.e b
   { out := plain [d.rows, d.n]
-    returned := if !c.ret then [] else if oneB then [group [3, d.n]]
-      else List.replicate 3 (if c.bias then b else plain [0])
+    returned := if !c.ret then [] else if oneB then [group [d.e, d.n]]
+      else List.replicate d.e (if c.bias then b else plain [0])
     inputs := if c.grouped then
         [if c.dw then (if c.save then x else group [d.rows, d.k]) else .absent]
-      else if !c.dw then missing else if c.save then [x, .absent, .absent] else slices
-    weights := if oneW then [if c.dx then group [3, d.n, d.k] else .absent]
-      else List.replicate 3 (if c.dx || !c.grouped then w else .absent)
+      else if !c.dw then missing else if c.save then x :: List.replicate (d.e - 1) .absent else slices
+    weights := if oneW then [if c.dx then group [d.e, d.n, d.k] else .absent]
+      else List.replicate d.e (if c.dx || !c.grouped then w else .absent)
     originals := if c.grouped then [] else missing
     biases := if c.bias && !c.grouped then biasSlots else []
-    indices := if c.grouped then [idx 3, idx 4, idx 4, idx 4] else []
+    indices := if c.grouped then [idx d.e, idx (d.e+1), idx (d.e+1), idx (d.e+1)] else []
     dx := if c.dx then x else .absent
     dw := weightSlots (c.dw && !c.fuse && !c.delay)
-    db := if !c.bias then [] else if oneB then [if c.ret then .absent else plain [3, d.n]]
+    db := if !c.bias then [] else if oneB then [if c.ret then .absent else plain [d.e, d.n]]
       else if c.ret then missing else biasSlots
     stored := weightSlots (c.dw && !c.fuse && c.delay) }
 
@@ -243,7 +258,7 @@ theorem metadata {k : Children} (hk : Contract k) (d : Dims) (c : Flags) :
   · cases c.ret <;> cases c.bias <;> cases c.grouped <;> cases c.sb <;> rfl
   · cases c.grouped <;> cases c.dw <;> cases c.save <;> rfl
   · cases c.dx <;> cases c.grouped <;> cases c.sw <;> rfl
-  · rfl
+  · trivial
   · cases c.bias <;> cases c.grouped <;> rfl
   · cases c.dw <;> cases c.delay <;> cases c.fuse <;> cases c.grouped <;> cases c.sw <;> rfl
   · cases c.ret <;> cases c.bias <;> cases c.grouped <;> cases c.sb <;> rfl

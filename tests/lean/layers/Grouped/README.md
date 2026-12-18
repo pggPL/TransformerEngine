@@ -11,8 +11,8 @@ The generated `ExtractedGrouped.lean` contains one conditional expression
 per result field.
 
 - `TEGrouped.cut_cat` proves that slicing by cumulative row counts recovers
-  each of three concatenated batches, including empty batches.
-- `TEGrouped.grouped_correct` proves agreement with three independent
+  every batch in a concatenation of arbitrarily many expert batches, including empty batches.
+- `TEGrouped.grouped_correct` proves agreement with independent
   affine maps, their input adjoints, weight outer-product sums and bias
   sums. It checks output order, returned biases, autograd slots, queue
   depth and weight buffers after one drain.
@@ -23,7 +23,7 @@ per result field.
 
 ## Scope
 
-6,144 executions cover the split and GroupedTensor paths, separate or packed
+6,144 executions at three experts cover the split and GroupedTensor paths, separate or packed
 weights and biases, absent or returned bias, input and weight gradient flags,
 gradient delay, fusion, overwrite, previous gradients, first microbatch
 (`True`, `False`, `None`) and saving the original input. The extractor checks
@@ -31,10 +31,13 @@ that packing and non-first microbatch variants agree after unpacking, leaving
 2,048 profiles. It checks returned bias identity, offset strides and that
 delayed gradients leave buffers untouched before the drain.
 
-Lean quantifies over row values and three arbitrary lengths with matching
-cotangent lengths. Python control flow is sampled at splits `[128, 0, 256]`,
-input width 128 and output width 256. The bridge to other lengths assumes the
-same control flow. Each run uses eager, grad-enabled BF16, uniform weight
+Lean proves the row slicing and deliveries by induction for arbitrary expert
+counts and lengths, including empty experts, given matching cotangent lengths.
+Python normalizes each observed list to its indexed expression, checking every
+expert separately. It also compares 1,152 flag profiles each at 1, 2, 4 and 12
+experts with the expressions obtained from splits `[128, 0, 256]`. Input width
+is 128 and output width 256. Applying these expressions to other calls assumes
+the same control flow and index-independent loop body. Each run uses eager, grad-enabled BF16, uniform weight
 flags and a direct backward call, even when autograd would skip it.
 
 `Contract` assumes per-expert GEMMs and reductions implement the specified

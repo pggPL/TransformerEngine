@@ -17,8 +17,8 @@ SHAPES = {
     (0,): "[0]",
     (M,): "[d.n]",
     (M, K): "[d.n, d.k]",
-    (N, M): "[3, d.n]",
-    (N, M, K): "[3, d.n, d.k]",
+    (N, M): "[d.e, d.n]",
+    (N, M, K): "[d.e, d.n, d.k]",
     (sum(SIZES), K): "[d.rows, d.k]",
     (sum(SIZES), M): "[d.rows, d.n]",
 }
@@ -37,7 +37,17 @@ def slot(t):
 
 
 def slots(ts):
-    return items(map(slot, ts))
+    terms = [slot(t) for t in ts]
+    if len(terms) != N:
+        assert len(terms) <= 1
+        return items(terms)
+    if len(set(terms)) == 1:
+        return f"(List.replicate d.e {terms[0]})"
+    if all(t == ".absent" for t in terms[1:]):
+        return f"({terms[0]} :: List.replicate (d.e - 1) .absent)"
+    symbolic = [term.replace(f"d.sizes {i}", "d.sizes i") for i, term in enumerate(terms)]
+    assert len(set(symbolic)) == 1 and "d.sizes i" in symbolic[0]
+    return f"(List.ofFn fun i : Fin d.e => {symbolic[0]})"
 
 
 class Accumulator:
@@ -85,7 +95,7 @@ def observe(env):
                 state.output_tensor_offsets,
             ]
             assert sizes == SIZES and all(len(o) == N + 1 for o in offsets)
-            indices = [f"(k.indices {len(t)} d.dev)" for t in (sizes, *offsets)]
+            indices = ["(k.indices d.e d.dev)", *["(k.indices (d.e+1) d.dev)" for _ in offsets]]
             x, orig, biases = [state.inputmat], [], []
         else:
             assert state.m_splits == SIZES
