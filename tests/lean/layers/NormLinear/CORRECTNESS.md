@@ -1,0 +1,176 @@
+<!-- Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- See LICENSE for license information. -->
+
+# LayerNormLinear correctness
+
+## What Lean checks
+
+`correctness.py` executes the checkout's Python on abstract tensors. It takes
+the bias, residual and scheduling assignments from the constructor. The
+public forward selects the compiled or eager path on a prepared module.
+The compiled boundary runs each of `_layernorm_linear_forward_impl` and
+`_layernorm_linear_forward_fake` separately, then the actual context setup,
+saved-tensor unpacking, gradient unpacking and corresponding backward.
+Eager runs both autograd methods and delayed `backward_dw()`. Boolean
+assignments include redundant settings such as a trainable absent bias.
+
+| Theorems | Scope |
+| --- | --- |
+| `admission` | 4,096 combinations of compile guards for local unsplit weights. Includes CPU offload, manual FSDP, opaque quantizer registration, GPU update control, fusion, delay, differentiable returned input and quantized input gradients or outputs. Models admission only for those options. |
+| `slots`, `fake_slots` | 65,536 profiles per side. 3 forward slots, 8 save slots with deduplication, 8 restored slots and 5 gradients in Python order. Covers LayerNorm/RMSNorm, training/inference, input/weight/bias differentiation, optional bias and returned norm, BF16 activations, independent FP32 input and parameter casts, current-scaling FP8 with or without a transpose, both backward overrides, and absent, empty, refreshed and populated caches. |
+| `parity_iff`, `cache_miss`, `flat` | Exact condition for disagreement of logical metadata, plus equality of ordered physical buffer descriptions even there. The latter counts only present data buffers. It ignores alias and absent slots. |
+| `train_iff` | 65,536 eager training assignments. Symbolic values and gradient destinations, norm and input residuals, bias routing, FP8 with ordinary backward, first/later/unspecified microbatch, overwrite, accumulation, delayed writes, marker and cache creation. Includes the [frozen-weight bias regression](README.md#known-counterexample) in the plain path. FP8 preprocessing already reduces the bias. |
+| `recovered`, `derivative` | For unquantized training outside the bias regression, combine immediate and deferred contributions and recover the weight increment from a fused write. The recovered gradients satisfy the same directional derivative theorem as the original eager proof. |
+| `fifo` | A submission to an arbitrary pending queue has the same drained state as a logical weight and bias update. An immediate write requires an empty queue. The earlier `Joint.pop_correct` proves that one pop preserves the drained state. |
+
+`before` is the main gradient immediately after autograd backward. The
+marker may already be true for a deferred write. `main` is the state after
+the required pop. `fifo` uses the main gradient at execution time. It
+assumes stable parameters and buffers, additive accumulation into existing
+ordinary gradients, FIFO order, and one pop per queued job. An additional
+32 Python checks compare empty and populated queues, with an older job
+updating the main buffer and existing weight and bias gradients recording
+in-place additions.
+
+## Mixed-precision workspace counterexample
+
+`module/_common.py::fake_quantized_weight` predicts the activation dtype
+for a newly quantized weight. Current scaling uses the parameter's dtype
+as its logical type. In particular, `Quantizer.quantize` ignores the dtype
+keyword in this path. With FP32 weights and BF16 activation, Lean proves
+the discrepancy when FP8 creates a fresh cached workspace or training
+saves an uncached quantized weight. A first microbatch refreshes the cache.
+On a valid cache hit both sides refer to the existing workspace.
+
+On an RTX 5880 Ada, the following check reached the public module cache.
+The compiled call uses the registered custom op. Its output plan
+reconstructs the wrapper with `TensorSpec.assemble`.
+
+```python
+import torch
+import transformer_engine.pytorch as te
+from transformer_engine.common.recipe import Float8CurrentScaling
+
+for cls in (te.Linear, te.LayerNormLinear, te.LayerNormMLP):
+    for compiled in (False, True):
+        torch.manual_seed(0)
+        m = cls(16, 16, device="cuda", params_dtype=torch.float32)
+        f = torch.compile(m, backend="eager", fullgraph=True) if compiled else m
+        for first in (True, False):
+            x = torch.zeros(16, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+            with torch.autocast("cuda", dtype=torch.bfloat16), te.autocast(
+                enabled=True, recipe=Float8CurrentScaling()
+            ):
+                y = f(x, is_first_microbatch=first)
+            y.sum().backward()
+            print(cls.__name__, compiled, first, y.dtype, x.grad.dtype,
+                  [(k, v.dtype, v._data.dtype) for k, v in m._fp8_workspaces.items()])
+```
+
+| Module | Eager wrapper | Compiled wrapper |
+| --- | --- | --- |
+| Linear | FP32 | FP32 |
+| LayerNormLinear | FP32 | BF16 |
+| LayerNormMLP, both weights | FP32 | BF16 |
+
+Both microbatches completed forward and backward. The data buffers were
+`uint8`, the result and input gradient were BF16. This demonstrates a
+difference in logical dtype. No numerical discrepancy was established.
+An independent comparison at the forward implementation boundary with
+`is_first_microbatch=None` found the same discrepancy in saved slot 1 for
+LayerNormLinear and slots 3 and 9 for LayerNormMLP, counting from zero.
+With BF16 parameters both sides agreed. Lean's `parity_iff` concerns
+LayerNormLinear. The other two rows are runtime controls.
+
+After a fix, keep the FP32 cases and require the fake path to satisfy the
+same metadata specification as the real path. Replace `parity_iff` and
+`cache_miss` with unconditional equality. After the bias regression is
+fixed, remove the `fault` guard and require unconditional training equality.
+
+## Column parallelism and the returned norm gradient
+
+`correctness_parallel.py` traces a separate BF16 profile with trainable
+norm parameters, no bias, no weight fusion, cache, overlap or delay. It
+runs the real and fake forward and backward separately on one rank, on
+column tensor parallelism (TP) and on column TP with sequence parallelism
+(SP). Each side covers 32 settings per mode. The constructor rejects
+`parallel_mode="row"` in `layernorm_linear.py` even though the argument's
+docstring lists it. `row_blocked` checks that rejection.
+
+`Parallel.metadata` covers the two outputs, eight raw save slots and five
+gradients, varying both input and weight differentiation. With SP, each
+rank contributes `m` rows, the GEMMs operate on `m*p` rows, and the norm
+backward and returned input gradient have `m` rows. The returned norm
+has `m*p` rows only when the gather is requested with SP.
+`Parallel.synchronization` checks launch and wait order down to the
+`torch.distributed` calls, including the second gather for weight backward.
+
+The three `*_values_iff` theorems specialize to both gradients requested.
+They compare projections, local weight gradients, gradients entering norm
+backward and the resulting input gradients. They assume the usual GEMM
+contracts, rank-local normalization with a fixed pullback and sum
+reductions. Each rank supplies one weight shard and one output gradient.
+The TP-only case assumes replicated inputs. For SP, `Order` is the bijection
+from rank and local row to gathered row, shared by every collective.
+`gather_adjoint` proves that summing over ranks and scattering is the
+adjoint of gathering the norm output, including its replication. The
+multi-rank claims are symbolic and do not test NCCL on multiple GPUs.
+
+### Known missing gradient
+
+With both `return_layernorm_output` and `return_layernorm_output_gathered`
+enabled, `_layernorm_linear_backward_impl` skips the addition of
+`grad_ln_out`. For SP the missing contribution is the reduce-scatter of
+the gathered output's gradient. Without SP it is the local gradient.
+The full trace agrees with the reference precisely when that omitted
+contribution vanishes or the two flags are not both enabled.
+The constructor keeps the gathered flag whenever the norm is returned.
+Its public docstring gives SP as an example and imposes no requirement to
+enable SP. No communication occurs with the default `parallel_mode=None`.
+
+```python
+import torch
+import transformer_engine.pytorch as te
+
+m = te.LayerNormLinear(16, 16, device="cuda", params_dtype=torch.bfloat16,
+                       return_layernorm_output=True, return_layernorm_output_gathered=True)
+x = torch.zeros(16, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+y, z = m(x)
+(0 * y.sum() + z.sum()).backward()
+print(m.layer_norm_bias.grad)
+```
+
+The LayerNorm shift gradient is the sum of incoming norm gradients over
+rows. `single_beta` proves the observed and expected reductions. On an RTX
+5880 Ada the vector of shape `(16,)` contained all zeros. Every entry
+should be 16. The result was the same after wrapping the module with
+`torch.compile(m, backend="eager", fullgraph=True)`. The controls with
+`return_layernorm_output_gathered=False` or with `te.LayerNormMLP`
+produced all 16s in both modes. After a fix, keep the reference and the
+nonzero upstream gradient, require unconditional trace equality, and
+expect all 16s on both sides of `single_beta`.
+
+## Contracts and limits
+
+The values proof uses real-valued GEMMs and reductions under
+`Joint.TexContracts`, the normalization and fused-add contracts in
+`NormLinearSpec.lean`, and arbitrary per-role FP8 quantization maps.
+A quantized norm is assumed to apply the input map to its ordinary output.
+There is no derivative claim for FP8 or rounding-error bound. The training
+trace assumes BF16 parameters and main buffer, a previously false marker,
+an empty initial cache, and trainable normalization parameters. The
+metadata comparison uses ready local 2D matrices of compatible nonzero
+sizes, trainable norm parameters, contiguous BF16 upstream gradients,
+fresh dense native outputs, FP32 normalization statistics and the per-tensor
+FP8 layout contract in `abstract.py`. The native quantizer is assumed to preserve the input's
+logical dtype, as observed in the GPU check. The fake layouts come from `TensorSpec.inner_names` and
+`create_inner_tensors`. Strides default to contiguous for these proxies.
+Aliases are dedup labels and object identity. No claim concerns arbitrary
+views, allocator addresses or storage reuse.
+
+The proof trusts extraction, module preparation, native contracts,
+autograd routing and save/restore, and the wrapper around registered
+operators. Outside the column-parallel profile it excludes split or distributed weights, communication,
+offload execution, graph capture, checkpointing, debug mode, quantized
+user outputs or user input gradients, and non-current FP8 recipes.
+The compiled public observation above is a separate runtime check.
