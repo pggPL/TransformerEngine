@@ -55,3 +55,25 @@ registration traces. `register_custom_op_with_autograd` has a
 separate boundary. The checks exclude graph capture and lowering,
 fusion-plan construction, dispatcher internals, numerical kernels and
 arbitrary Python effects.
+
+## Persistent fuser and recomputation
+
+[check_replay.py](check_replay.py) isolates the parameter and extra-input
+test in `OperationFuser.maybe_fuse_ops`. It checks the loop and the
+first-match break and executes the Python predicate, including a
+missing extra input. `FuserReplay.frozen_prefix` proves that scanning
+arbitrary lists of these demand summaries skips exactly the frozen
+prefix when gradients are enabled and the initial input is frozen.
+
+`replay_correct` and `refresh_cutoff` check a persistent fuser with two
+RMSNorm operations and no fusion rewrites. The four calls alternate a
+no-grad profile and a profile with independently chosen grad mode and
+input and weight requests. A current-scaling recipe can change the
+power-of-two setting or backward override. The 64 configurations run
+in eager, real and fake dispatch. The trace checks both plan identities
+on cache hits, the backward cutoff, saved count, raw gradients,
+cache size and number of recipe resets per operation. The proof covers
+this sequence of calls under identical effective operand geometry. It
+does not run the PyTorch checkpoint mechanism. Neither operation owns
+a quantizer. The [Quantize counterexample](../Conversions/CORRECTNESS.md)
+shows why reselecting a fuser plan alone cannot imply rebuilt quantizers.
