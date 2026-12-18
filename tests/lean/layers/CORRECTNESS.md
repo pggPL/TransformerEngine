@@ -1,0 +1,148 @@
+<!-- Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- See LICENSE for license information. -->
+
+# Forward, backward and compilation coverage
+
+Use the [Lean setup](../README.md) once. Run these CPU checks in an
+isolated environment. The extractors execute source from the checkout.
+
+```bash
+bash qa/L0_lean/test.sh --correctness MHA
+bash qa/L0_lean/test.sh --correctness DPA MHA Transformer
+bash qa/L0_lean/test.sh --correctness
+TE_LEAN_CHECK_EXTRACTION=1 bash qa/L0_lean/test.sh
+```
+
+Each named suite first checks its [value contract](README.md). Omitting
+names selects all 21 suites. The last command also runs the original Linear
+checks, [layer composition](../Composition.lean), [memory proofs](MEMORY.md)
+and optional exhaustive comparisons for symbolic decision trees.
+
+## Reading the results
+
+- **Direct** compares metadata extracted from distinct real and fake
+  implementations. Check the linked profile for the exact slots. Common
+  fields are presence, shape, dtype, device and strides. Saved aliases,
+  gradients and quantizer buffers vary by interface.
+- **Child** propagates metadata through the extracted graph assuming
+  compatible primitive or sublayer contracts. The wrapper has no separate
+  registered fake for that path.
+- **Fallback** covers a pass without a usable custom op. The check concerns
+  the eager route or its agreement with the graph selected under compilation.
+  An empty registration provides no evidence about a fake kernel.
+
+A directional derivative pairs the incoming gradient with output changes
+along an input and parameter direction. An adjoint proof moves that pairing
+back through the operations. For an autograd graph, instantiate each child
+at the saved forward state and supply its local differential and pullback.
+This assumes PyTorch delivers and accumulates the edge gradients. Quantized
+paths use the effective operands or the explicitly stated straight-through
+rules. Rounding, mutation outside a contract and higher-order gradients need
+separate arguments. A metadata match can coexist with a wrong gradient.
+
+## Matrix
+
+The suite links give the exact configuration axes, assumptions and source
+paths. Forward theorems generally live in `<Name>.lean`. The additional
+backward and metadata theorems live in `<Name>Correctness.lean`.
+
+| Layer or suite | Forward | Backward or derivative | Metadata and limits |
+| --- | --- | --- | --- |
+| [Linear](../README.md) | `linear_correct`, `values_correct` | `plain_derivative`, `main_grad_sum` | Direct. [Compile](../Compile.lean) checks eight products including cache and replay. |
+| [Norms](Norms/CORRECTNESS.md) | `norms_correct` | `norms_derivative`, `registered_derivative` | Direct for LayerNorm and RMSNorm ops. `dispatch` covers the wrappers. `quantized_output` checks current scaling. |
+| [NormLinear](NormLinear/CORRECTNESS.md) | `train_iff`, `admission` | `derivative`, `fifo` | Direct. `parity_iff` identifies the FP8 dtype exception. Frozen weight can suppress bias. |
+| [NormMLP](NormMLP/CORRECTNESS.md) | `observed`, `correct_iff` | `delivered_derivative`, `partial_write` | Direct. `metadata`, `rebuilt` cover BF16. Frozen FC2 and asymmetric delayed training have separate exceptions. |
+| [Grouped](Grouped/CORRECTNESS.md) | `grouped_correct` | `layer_derivative`, `main_grad_sum` | Child. `fake_real` covers three experts with BF16 buffers. |
+| [Padding](Padding/CORRECTNESS.md) | `aligned`, `round_trip` | `forward_backward`, `adjoints` | Child. `fake_real` covers pad and unpad, alias and copy. |
+| [Rotary](Rotary/CORRECTNESS.md) | `frequency`, `pairing` | No gradient edge for the generated position tables | Child. `fake_real` also checks both grad flags. |
+| [MLA](MLA/CORRECTNESS.md) | `projection_correct` | `backward_adjoint`, `real_gradients` | Child plus direct comparison of delegated Linear helpers. `delayed_unfused` is outside Linear's compiled domain. |
+| [DPA](DPA/CORRECTNESS.md) | `forward_correct`, `routes` | `dispatch_adjoint` for all three backend choices. `forward_adjoint` for separate fused BSHD including reentrant replay | Child `dispatch_metadata`. Direct fused `metadata` checks 43 positions and 15 layouts, with batch two. |
+| [MHA](MHA/CORRECTNESS.md) | `forward_correct`, `compiled_graph` | `backward_adjoint`, `packGrad_correct` | Child. `fake_matches_real` covers self and cross attention with optional returns. |
+| [Delta](Delta/CORRECTNESS.md) | `forward`, `householder_order` | `python_backward`, `input_adjoint`, `output_adjoint` | Child. `child_metadata` covers the four local variants, layouts and final state. |
+| [Sparse](Sparse/CORRECTNESS.md) | `compressor_correct`, `indexer_correct`, `dsv4_correct` | `native_backward`, `sparse_gradients`, `index_discrete` | Child. `metadata` and the three slot formulas cover training with fixed discrete choices. |
+| [Transformer](Transformer/CORRECTNESS.md) | `transformer_correct`, `dropPath_correct` | `transformer_backward`, `dropPath_backward` | Child. `transformer_metadata` assumes child contracts and fixed randomness on admitted layouts. |
+
+| Fusible ops | Forward | Backward or derivative | Metadata and limits |
+| --- | --- | --- | --- |
+| [Activations](Activations/CORRECTNESS.md) | `plain_correct`, `scaled_correct`, `gate_value`, `clamped_value` | The four `*_derivative` families | Direct `metadata` for 13 classes and selected BackwardActivationBias fusions. Child `eager_correct` for six scaled or extra-input classes. |
+| [Conversions](Conversions/CORRECTNESS.md) | `l2_correct`, `quantize_correct` | `effective_gradient` for L2. Quantize checks the selected gradient conversion | Direct `same_metadata` for L2. Quantize uses `fallback` and child contracts. |
+| [CollectiveOps](CollectiveOps/CORRECTNESS.md) | `gather`, `scatter`, `reduce` | Three adjoints, with shared cotangents for AllReduce | Fallback. `metadata`, `gradient_rows` cover rank counts, layouts and aliases. |
+| [Sequential](Sequential/CORRECTNESS.md) | `sequential_correct` | `sequential_adjoint`, `reverse_chain` | Child. `fake_real` composes arbitrary group lists and side channels. |
+| [ShapeOps](ShapeOps/CORRECTNESS.md) | `step_correct` | `backward_derivative` | Fallback. `fake_real`, `reshape_alias` cover four ops including view and copy choices. |
+| [LinearOps](LinearOps/CORRECTNESS.md) | `values` | `derivative`, `accumulation`, `repeated_overwrite` | Direct BasicLinear and Bias, child collectives in ops.Linear. `metadata` includes TP/SP. Arithmetic is local. |
+| [GroupedOps](GroupedOps/CORRECTNESS.md) | `batched_correct`, `grouped_correct` | `batched_derivative`, `grouped_derivative`, `accumulate` | Fallback. `batch_dispatch`, `group_dispatch` include three-expert metadata and write destinations. |
+| [Elementwise](Elementwise/CORRECTNESS.md) | `bias_correct`, `scale_correct`, `dropout_correct` | `bias_derivative`, `scale_derivative`, `dropout_derivative` | Direct Bias `metadata`. Child `eager_correct` for ConstantScale and fixed-mask Dropout. |
+| [MoE](MoE/CORRECTNESS.md) | `training_correct` | `routing_adjoint`, `derivative` | Direct `metadata` for the four graph-mode EP operators used by dispatch and combine in the BF16 profile. |
+
+## Tensor and sequence parallelism
+
+The named suites below also compile a separate `<Name>Parallel.lean`.
+These checks use collective contracts. They do not execute multiple GPUs.
+
+- [LayerNormLinear](NormLinear/NormLinearParallel.lean) checks row rejection,
+  column tensor parallelism and sequence parallelism. `metadata` compares
+  real and fake slots. `synchronization` checks operation and wait order.
+  The three `*_values_iff` theorems characterize when a cotangent from
+  the returned normalization contributes as expected. With both return
+  and gather enabled, the missing contribution must be zero for agreement.
+- [LayerNormMLP](NormMLP/NormMLPParallel.lean) checks the column and row
+  projections, extra normalized output and its gradient before or after
+  reduction. `communication`, `metadata` and `adjoint` cover the route,
+  per-rank dimensions and pairing including parameter contributions.
+- [MultiheadAttention](MHA/MHAParallel.lean) checks the self and cross
+  attention paths. `shapes` and `routes` relate sequence shards to the
+  gathered Q/K/V rows and reductions. `input_adjoint` assumes the child
+  adjoints and replicated directions where required.
+
+## Registration boundaries
+
+[registration.py](../registration.py) executes the four module registrations
+in `dynamo/custom_op.py` with a local dispatcher and distinct tokens for
+kernel results. Both the base and wrapper callbacks run for real and fake.
+[Registration.forward](../Registration.lean) checks the split between user
+outputs and tensors sent to context setup. `backward` checks which fields
+receive the restored tensors and incoming gradients and where each result
+lands in the forward argument schema. `agree` transfers equality of local
+gradient slots through that scatter.
+
+This checks single-buffer tensor slots, the tensor arm of tensor-or-quantized
+inputs, and a shared scalar bundle. Python also checks every mask of returned
+gradients, restoration of differing input shapes, a sparse optional-slot
+example and the actual None sentinel logic, including empty BF16 and FP32
+tensors. Empty complex32 is reserved. The module-specific setup callback
+supplies new tokens here. For instance, [DPA](DPA/CORRECTNESS.md) separately
+checks how 14 saved positions become 18 restored positions. The adapter
+does not validate the contents of that transformation, subclass dispatch,
+Dynamo tracing or the PyTorch dispatcher.
+
+- [OperationFuser](Norms/FUSER.md) uses `register_custom_op` independently
+  for forward and backward. `permits_iff` covers group admission and the
+  frozen prefix. `payload_roundtrip` and `saved_ranges` check packing and
+  slicing. The per-op profiles distinguish direct comparisons at compute
+  methods from execution through registration.
+- [Softmax](DPA/SOFTMAX.md) checks eight decorators, their autograd wiring
+  and overwrite guards. Masked forward on a transposed input gives a stride
+  counterexample at the helper boundary.
+- [KV cache, FA and THD](DPA/KV.md) covers seven decorators, including
+  setup and reverse conversion for THD. Cache writes have no backward.
+  The selected EP graph does not call the separate prepare and dispatch
+  registrations. Standalone router, permutation and ONNX helpers are outside
+  this layer inventory.
+
+## Extending coverage
+
+The [Linear configuration proof](../README.md#configurations-of-public-linear)
+checks admission against a large enumerated family, constructor projections,
+parallel reductions, queue behavior, cache reuse and local rounding bounds.
+Its metadata products have a separate domain. Other suites use their own
+profiles. Shape agreement under a collective contract does not establish
+distributed arithmetic, synchronization or all overlap and sharding choices.
+The links above identify which flags, recipes, gradients, layouts and
+checkpoint modes actually enter each proof.
+
+For a new branch, update `correctness.py` to execute both implementations
+independently when both exist. Keep the expected formulas in Lean. Include
+returned and saved slots in order, and check gradient delivery separately
+from slot geometry. Try changing an operand or a slot in an isolated copy
+to confirm the proof observes that branch. Keep any counterexample's
+profile after a fix and update its expected property.

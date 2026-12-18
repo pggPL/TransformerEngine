@@ -50,6 +50,7 @@ OPS = {
     "Elementwise": "Bias ConstantScale Dropout",
     "MoE": "MoeDispatch MoeCombine",
 }
+PARALLEL = {"MHA", "NormLinear", "NormMLP"}
 
 
 def exported(file, modules=None):
@@ -108,13 +109,16 @@ def compile_module(name):
     return result.stdout
 
 
-def check(name, memory=False):
+def prove(folder, module):
+    shutil.copy(folder / (module + ".lean"), ".")
+    result = compile_module(module)
+    if "depends on axioms:" not in result and "does not depend on any axioms" not in result:
+        raise ValueError(f"{module}: add #print axioms for the main theorem")
+    return result
+
+
+def build(folder, module, script, *, allow_missing_extraction=False):
     start = time.monotonic()
-    folder = SUITES / name
-    if memory and name == "Sequential" and not Path("Sequential.olean").exists():
-        check(name)
-    module = name + "Memory" if memory else name
-    script = "memory.py" if memory else "extract.py"
     env = dict(os.environ, PYTHONPATH=str(HERE), PYTHONDONTWRITEBYTECODE="1")
     subprocess.run([sys.executable, str(folder / script)], env=env, check=True)
     spec = module + "Spec"
@@ -122,24 +126,55 @@ def check(name, memory=False):
         shutil.copy(folder / (spec + ".lean"), ".")
         compile_module(spec)
     extracted = "Extracted" + module
-    if not memory or Path(extracted + ".lean").exists():
+    if not allow_missing_extraction or Path(extracted + ".lean").exists():
         compile_module(extracted)
-    shutil.copy(folder / (module + ".lean"), ".")
-    result = compile_module(module)
-    if "depends on axioms:" not in result and "does not depend on any axioms" not in result:
-        raise ValueError(f"{module}: add #print axioms for the main theorem")
+    result = ""
+    parallel = folder.name + "Parallel"
+    if script == "correctness.py" and folder.name in PARALLEL:
+        result = prove(folder, parallel)
+    result += prove(folder, module)
     print(f"{module} ({time.monotonic()-start:.2f}s)\n{result}", end="", flush=True)
 
 
-def prepare_values(selected):
-    if not Path("Operator.olean").exists() and any(
-        "import Operator" in path.read_text()
+def check(name, kind="layer"):
+    values = kind == "correctness" or (kind == "memory" and name == "Sequential")
+    if values and not Path(name + ".olean").exists():
+        check(name)
+    if kind == "layer":
+        build(SUITES / name, name, "extract.py")
+    else:
+        build(
+            SUITES / name,
+            name + kind.title(),
+            kind + ".py",
+            allow_missing_extraction=kind == "memory",
+        )
+
+
+def prepare_values(selected, correctness=False):
+    imports = {
+        mod
         for name in selected
         for path in (SUITES / name).glob("*.lean")
-    ):
+        if correctness or path.stem in (name, name + "Spec")
+        for mod in re.findall(r"^import (\w+)", path.read_text(), re.MULTILINE)
+    }
+    if not Path("Operator.olean").exists() and {"Operator", "LinearMath"} & imports:
         subprocess.run([sys.executable, str(HERE / "extract.py")], check=True)
         for module in ("Decisions", "Policy", "LinearMath", "Queue", "Operator"):
             print(compile_module(module), end="", flush=True)
+    if correctness:
+        if not Path("Metadata.olean").exists():
+            print(compile_module("Metadata"), end="", flush=True)
+        if "Fuser" in imports:
+            build(SUITES / "Norms", "Fuser", "fuser_proof.py")
+        for module, folder in (
+            ("NormCorrectnessSupport", "NormLinear"),
+            ("OpsMeta", "Activations"),
+        ):
+            if module in imports:
+                shutil.copy(SUITES / folder / (module + ".lean"), ".")
+                print(compile_module(module), end="", flush=True)
 
 
 def prepare_memory(selected):
@@ -149,12 +184,12 @@ def prepare_memory(selected):
         print(compile_module("LinearMemorySupport"), end="", flush=True)
 
 
-def check_memory_files(names, selected):
+def check_files(names, selected, kind):
     if selected == names:
-        folders = {d.parent.name for d in SUITES.glob("*/memory.py")}
-        assert names == folders, f"Update memory suites for {sorted(names ^ folders)}"
+        folders = {d.parent.name for d in SUITES.glob(f"*/{kind}.py")}
+        assert names == folders, f"Update {kind} suites for {sorted(names ^ folders)}"
     for name in sorted(selected):
-        for file in ("memory.py", name + "Memory.lean", "MEMORY.md"):
+        for file in (kind + ".py", name + kind.title() + ".lean", kind.upper() + ".md"):
             path = SUITES / name / file
             if not path.is_file():
                 raise FileNotFoundError(path)
@@ -165,23 +200,31 @@ def main():
         raise RuntimeError("The layer extractors require assertions")
     start = time.monotonic()
     names = check_coverage()
-    memory = sys.argv[1:2] == ["--memory"]
-    if memory:
+    args = sys.argv[1:]
+    kind = "layer"
+    if args and args[0] in ("--memory", "--correctness"):
+        kind = args.pop(0)[2:]
+    if kind == "memory":
         names.add("Linear")
-    selected = set(sys.argv[2:] if memory else sys.argv[1:]) or names
+    selected = set(args) or names
     if not selected <= names:
         raise ValueError(f"Unknown layer suites: {sorted(selected - names)}")
-    if memory:
-        check_memory_files(names, selected)
+    if kind != "layer":
+        check_files(names, selected, kind)
+    if kind == "memory":
         prepare_memory(selected)
     else:
-        prepare_values(selected)
+        prepare_values(selected, kind == "correctness")
+    if kind == "correctness" and {"NormLinear", "NormMLP", "DPA"} & selected:
+        build(HERE, "Registration", "registration.py")
+    if kind == "correctness" and "DPA" in selected:
+        build(SUITES / "DPA", "Softmax", "softmax.py")
+        build(SUITES / "DPA", "AttentionKV", "kv.py")
     workers = int(os.environ.get("TE_LEAN_JOBS", "4"))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        list(pool.map(lambda name: check(name, memory), sorted(selected)))
-    if not memory and {"DPA", "MHA", "Transformer"} <= selected:
+        list(pool.map(lambda name: check(name, kind), sorted(selected)))
+    if kind == "layer" and {"DPA", "MHA", "Transformer"} <= selected:
         print(compile_module("Composition"), end="")
-    kind = "memory" if memory else "layer"
     count = len(selected)
     noun = "suite" if count == 1 else "suites"
     print(f"Verified {count} {kind} {noun} in {time.monotonic()-start:.2f}s")

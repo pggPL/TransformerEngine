@@ -18,7 +18,7 @@ export PYTHONDONTWRITEBYTECODE=1
 cp ./*.lean "$work/"
 src=$PWD
 cd "$work"
-if [[ ${1:-} == --layers || ${1:-} == --memory ]]; then
+if [[ ${1:-} == --layers || ${1:-} == --memory || ${1:-} == --correctness ]]; then
     if [[ $1 == --layers ]]; then
         shift
     fi
@@ -49,3 +49,4 @@ for module in Decisions Metadata ExtractedMeta Compile Policy LinearMath Queue O
 done
 python3 "$src/layer_suites.py"
 python3 "$src/layer_suites.py" --memory
+python3 "$src/layer_suites.py" --correctness

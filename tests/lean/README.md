@@ -15,11 +15,12 @@ With a prebuilt Mathlib for Lean 4.34.1, export its `LEAN_PATH` before
 running the script to reuse it. The script runs selected Python source from
 the checkout. Run it in an isolated environment without credentials.
 
-See the [layer index](layers/README.md) and [memory contracts](layers/MEMORY.md).
-To check a single layer, run `bash qa/L0_lean/test.sh --layers MHA` for its
-value contract or `bash qa/L0_lean/test.sh --memory MHA` for its forward and
-backward memory peaks. The default command above runs both families and
-the complete Linear checks below.
+Use the [layer index](layers/README.md), [correctness matrix](layers/CORRECTNESS.md)
+and [memory contracts](layers/MEMORY.md) to choose individual checks.
+For example, `bash qa/L0_lean/test.sh --correctness MHA` runs the MHA value,
+backward and metadata proofs. Use `--layers MHA` for just the value suite or
+`--memory MHA` for forward and backward memory peaks. The default command
+above runs all three families and the complete Linear checks below.
 
 ## Linear gradient and compilation checks
 
