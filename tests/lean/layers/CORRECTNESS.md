@@ -66,7 +66,7 @@ backward and metadata theorems live in `<Name>Correctness.lean`.
 | [Padding](Padding/CORRECTNESS.md) | `aligned`, `round_trip`, `public_pair` | `forward_backward`, `adjoints`, `directional` | Child. `fake_real` covers pad and unpad, alias and copy. |
 | [Rotary](Rotary/CORRECTNESS.md) | `frequency`, `pairing`, `public_table` | No gradient edge for the generated position tables | Child. `fake_real` also checks both grad flags. |
 | [MLA](MLA/CORRECTNESS.md) | `projection_correct` | `backward_adjoint`, `real_gradients` | Child plus direct comparison of delegated Linear helpers. `delayed_unfused` is outside Linear's compiled domain. |
-| [DPA](DPA/CORRECTNESS.md) | `forward_correct`, `routes` | `dispatch_adjoint` for all three backend choices. `forward_adjoint` for separate fused BSHD including reentrant replay | Child `dispatch_metadata`. Direct fused `metadata` checks 43 positions and 15 layouts, with batch two. |
+| [DPA](DPA/CORRECTNESS.md) | `forward_correct`, `routes` | `dispatch_adjoint` for all three backend choices. `forward_adjoint` for 15 fused layouts including reentrant replay | Child `dispatch_metadata`. Direct fused `metadata` checks 43 positions and 15 layouts, with batch two. |
 | [MHA](MHA/CORRECTNESS.md) | `forward_correct`, `compiled_graph` | `backward_adjoint`, `packGrad_correct`, `TPTraining.training_iff` | Child for MHA. Direct projection comparisons cover BF16 THD with optional norm output. |
 | [Delta](Delta/CORRECTNESS.md) | `forward`, `householder_order` | `Delta.Complete.layer`, `input_adjoint`, `output_adjoint` | Child. `child_metadata` covers the four local variants, layouts and final state. |
 | [Sparse](Sparse/CORRECTNESS.md) | `compressor_correct`, `indexer_correct`, `dsv4_correct` | `Joint.end_to_end`, `derivative`, `parameter_derivative` | Child. `metadata` and the three slot formulas cover training with fixed discrete choices. |
@@ -103,7 +103,9 @@ call and the real and fake slots.
 - [MultiheadAttention](MHA/CORRECTNESS.md#joint-tp-training-profile)
   uses `TPTraining.training_iff` for BF16 THD self and cross attention with
   two or three TP ranks. It checks projection metadata and a distributed
-  adjoint under DPA and collective contracts.
+  adjoint under DPA and collective contracts. A separate [packed FP16
+  profile](MHA/ATTENTION.md) supplies the observed constructor arguments,
+  tensor views and cotangents to DPA on a single rank.
 - [DotProductAttention](DPA/CORRECTNESS.md#joint-public-profile) uses
   `DPAProof.Joint.public_contract`. It relates admission to the value,
   adjoint and 43 metadata entries for fused FP16 cross attention in
