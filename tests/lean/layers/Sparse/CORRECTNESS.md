@@ -44,3 +44,55 @@ tables and sequence metadata are fixed. The native shape and arithmetic
 contracts, the translation to graph operations and layout-valid inputs
 remain trusted. The proof covers first-order routing, excluding rounding,
 autograd execution order, cache updates and higher-order gradients.
+
+## Admission and construction
+
+[check_admission.py](check_admission.py) lowers the rejection conditions
+from the DSv4 constructor, RoPE width guard, forward and packed prefix
+builder. [SparseAdmission.lean](SparseAdmission.lean) proves that passing
+these checks is equivalent to `ValidConfig`. Dimensions are natural
+numbers, with `seq` the supplied maximum in packed mode. A packed offsets
+vector has length `batch + 1`. Its values, bounds and monotonicity remain
+caller obligations. The public host checks alone do not ensure cuDNN
+support or that the child layers accept every configuration.
+
+[check_construction.py](check_construction.py) runs the three constructors
+and the default rotary constructor on accepted branches. It checks option
+forwarding using distinct tags for device, parameter dtype, epsilon and
+frequency base. [SparseConstruction.lean](SparseConstruction.lean) proves
+the fused widths, normalization sizes, indexer selection, sink and APE
+geometry, and the exact reconstruction of channels by output groups. It
+distinguishes default lazy, prebuilt and custom rotary modules. This
+covers constructor wiring under successful child allocation, without
+checking arbitrary custom rotary code or available device types.
+
+## Default rotary cache
+
+[check_cache.py](check_cache.py) traces the actual cache miss, growth,
+device move and hit paths. [SparseCache.lean](SparseCache.lean) proves
+that every transition preserves frequencies, that the next shorter lookup
+on the same device reuses the table, and that compressed lookups use
+in-bounds window starts. The table builder supplies stable frequencies
+for the same positions, and device moves preserve values. The proof
+assumes a fixed ratio, width and frequency base across calls.
+
+Compared with Linear, these layers expose no independent TP, SP, weight
+cache or activation checkpoint settings. DSv4 rejects global FP8. The
+child contracts cover the actual projection and norm implementations.
+The cache above is specific to the default RoPE module.
+
+## Packed causal indices
+
+[check_indices.py](check_indices.py) symbolically executes
+`_prepare_sparse_kv_indices` on an arbitrary query row, for both HCA and
+CSA. [SparseIndices.lean](SparseIndices.lean) proves the exact local window
+and its padding, the eligibility of each CSA candidate, and completeness
+of HCA when capacity covers the sequence's compressed length. A compressed
+entry is live exactly when it belongs to this sequence and its entire
+block has finished. The returned live index includes the offset of all
+uncompressed entries. The invalid sentinel is `-1`.
+
+Assume valid prefixes, correct row assignment by repeat-interleave,
+standard broadcasting and arange semantics, and indices that fit INT32.
+The proof treats the CSA top-k values as arbitrary candidates. The child
+kernel's score ranking is a separate contract.
