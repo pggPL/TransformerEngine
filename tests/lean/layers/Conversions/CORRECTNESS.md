@@ -127,3 +127,134 @@ the number saved. `matrix_derivative` relates the row gradients in the
 extracted value expression to the derivative of the sum of paired
 outputs over any number of rows. Perturbations act on the effective
 input after any decoding.
+
+## Outstanding backward calls
+
+[check_overlap.py](check_overlap.py) keeps the first autograd context
+alive while invoking the same `Quantize` in a separate scope. The 1,280
+profiles vary FP8 and high-precision override in the first call, forward
+and backward requests, packed gradient, compile flag, persistent fuser,
+grad mode on subsequent calls and five schedules. The schedules are
+no further call, another current-scaling call, one FP8-disabled call,
+an MXFP8 call, and a disabled call followed by current scaling with
+power-of-two scales. Probes use BF16 matrices of shape 128 by 128.
+
+`QuantizeOverlap.missing_iff` characterizes a TypeError. The first
+call has to request backward quantization under FP8 without override,
+the gradient must be dense, and the final intervening call must have
+FP8 disabled. `preserved_iff` distinguishes reuse of the first quantizer
+from replacement by a different one. `gradient_iff` characterizes
+agreement with the gradient in isolation, including the case where
+different quantizers happen to give the same result. It takes explicit
+maps for each quantizer at invocation time. The device and compilation
+assumptions of the recipe profiles above apply.
+
+A minimal eager example on the same Ada system used one BF16 CUDA
+element. Start with `op = te.ops.Quantize(False, True)` and
+`x = torch.ones(1, device="cuda", dtype=torch.bfloat16, requires_grad=True)`.
+Call `y = op(x)` under `te.autocast` with
+`Float8CurrentScaling(use_power_2_scales=False)`, then exit the scope.
+Calling `y.backward(torch.full_like(x, 1.3))` gave 1.296875 after decoding
+the gradient. Inserting a single `op(x.detach())` under `torch.no_grad()`
+without FP8 before backward raised `'NoneType' object is not callable`
+at `Quantize.op_backward`. Following that intervening call with another
+under current scaling with power-of-two scales enabled gave 1.25.
+
+## CustomRecipe factories
+
+[check_custom.py](check_custom.py) executes 640 fresh profiles through
+`CustomRecipeState`, including delayed requests, missing factory results,
+current scaling and two `IdentityQuantizer` settings. It checks every
+received role has empty fields. `QuantizeCustom.slots` proves that
+each enabled direction on a successful call triggers one factory
+invocation even if that pass ultimately skips quantization. It also
+checks HYBRID delayed direction and observes the held high-precision
+buffer alias for identity and fresh storage on the BF16 to FP32 cast.
+`valid_iff_python` covers the rejection of a missing result and the
+compile guard for active delayed requests, including a backward slot
+with a dequantized override. The checks use BF16 matrices of shape
+128 by 128, mocked delayed allocation and constructor calls, and
+the real identity quantizer with a wrapper fixture. Arbitrary callable
+effects and delayed global reductions remain outside the model.
+
+## Combined training results
+
+[check_training.py](check_training.py) checks 256 L2 profiles with both
+input and global gradient switches, comparing their metadata to the
+effective training mode for all eight registration schedules. Under the
+arithmetic contract, `L2Public.training_iff` relates admission and gradient
+demand on contiguous inputs to the constructor RNG state, saved count,
+metadata, values, gradients and derivative of the sum over all effective
+rows. This specialization uses FP32 or BF16 and positive epsilon.
+
+For `Quantize`, the same extractor checks 1,024 public flag assignments
+across supported combinations of the eleven built-in profiles. It varies
+extra inputs, a keyword, grad mode, input trainability, compile flag,
+direction flags, a dequantized override and both storage flags.
+`QuantizeTraining.training_iff` combines successful admitted recipe
+construction, an active backward and agreement of both value traces
+with the same slot functions. It assumes the two nonempty overrides
+have the same effect on dispatch, as checked by the fresh-state probes
+above. The theorem covers a fresh invocation. The separate cache and
+overlap results show what can fail when an instance is reused.
+
+## Cache over a sequence of calls
+
+[check_cache.py](check_cache.py) checks both slot identities, constructor
+descriptors and actual kernel selection across 1,936 pairs of calls to
+`Quantize(True, True)`. These cover FP8 disabled and ten non-delayed
+built-in profiles, compile and persistent fuser flags, and independently
+enabled dequantized overrides. The tests use immediate backward after
+each forward and the same hardware projections as the recipe tests
+with capability 9.0. They assume the quantizer families are available.
+
+`QuantizeCache.retained_iff` characterizes the two-slot reuse decision
+by recipe class. Under the assumption that this transition continues
+to apply from a cached state, `trace` proves by induction that the
+active quantizers come from the first profile in the final uninterrupted
+run of that class. `fresh_iff` states exactly when the two descriptors
+agree with a fresh invocation. `reset` proves that an intervening
+disabled invocation suffices. `block_gradient_counterexample` shows
+the stale 2D input and 1D gradient descriptors when switching to 1D
+input and 2D gradient scaling. These are constructor observations.
+The proof does not claim that every operand would change numerically
+or that these formats are executable on the same GPU.
+
+## Delayed scaling state
+
+[check_delayed.py](check_delayed.py) runs 128 pairs of separate eager
+autocast regions on `Quantize(True, True)`, with persistent and transient
+fusers. It executes the global state manager's registration, entry,
+restoration, exit and both update directions up to the fused update
+kernel. The probes use histories of length two and four and verify
+that the quantizer and global update see the same scale storage and
+the first row of the same history after shrinking or growing. Row
+tokens model copies of history entries. The check assumes no graph
+capture, distributed reduction, competing modules or other group.
+
+`QuantizeDelayed.history` proves resizing and history reuse.
+`fresh_iff` shows that the update arguments match the requested ones
+exactly when the margin and format are unchanged. In a separate eager
+check on the Ada system above with BF16 ones, shape `(16,16)`, HYBRID,
+history length two and `reduce_amax=False`, changing the margin from
+zero to one left the forward and backward scales at 448 and 57344 for
+three calls. A fresh op gave 224 and 28672. The installed recipe repr
+omitted two algorithm fields held constant in this test. The Lean
+extraction uses the checkout's repr and tests arguments to the
+update kernel, excluding its arithmetic.
+
+## L2 input rank
+
+[check_rank.py](check_rank.py) executes the forward helpers on an
+arbitrary-rank shape and replays 30 calls through the eager and two
+registered paths. `L2Rank.saved_shape_iff` proves agreement of the saved
+reciprocal-norm shape exactly for nonempty shape lists, assuming
+PyTorch's last-axis reduction with `keepdim=True`. A scalar has no
+last axis, but the public call accepts it. The reduction preserves
+rank zero and the fake appends a singleton.
+
+A CPU control with `NVTE_TORCH_COMPILE=0` ran the public operation and
+backward on FP32 shapes `()`, `(1,)`, `(2,)` and `(2,1)`. The scalar
+output and gradient had rank zero. Calling the actual real and fake
+forward helpers showed the saved shape discrepancy only in the scalar
+case. This control does not execute a compiled graph.
