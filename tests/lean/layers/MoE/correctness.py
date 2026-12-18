@@ -223,17 +223,24 @@ def trace(fake, training, idx, quant_y, quant_u, missing):
 
 
 seen, called = [], []
-lines = ["import MoECorrectnessSpec", "", "namespace MoE.Check"]
-for fake, name in ((False, "realEP"), (True, "fakeEP")):
-    lines += [
-        f"\ndef {name} (d : Dims) (train wide : Bool) : Result :=",
-        "  match train, wide with",
-    ]
-    for train, wide in product((False, True), repeat=2):
-        results = {
-            trace(fake, train, "i64" if wide else "i32", *flags)
-            for flags in product((False, True), repeat=3)
-        }
-        (result,) = results
-        lines.append(f"  | {str(train).lower()}, {str(wide).lower()} => {result}")
-Path("ExtractedMoECorrectness.lean").write_text("\n".join(lines + ["", "end MoE.Check", ""]))
+
+
+def main():
+    lines = ["import MoECorrectnessSpec", "", "namespace MoE.Check"]
+    for fake, name in ((False, "realEP"), (True, "fakeEP")):
+        lines += [
+            f"\ndef {name} (d : Dims) (train wide : Bool) : Result :=",
+            "  match train, wide with",
+        ]
+        for train, wide in product((False, True), repeat=2):
+            results = {
+                trace(fake, train, "i64" if wide else "i32", *flags)
+                for flags in product((False, True), repeat=3)
+            }
+            (result,) = results
+            lines.append(f"  | {str(train).lower()}, {str(wide).lower()} => {result}")
+    Path("ExtractedMoECorrectness.lean").write_text("\n".join(lines + ["", "end MoE.Check", ""]))
+
+
+if __name__ == "__main__":
+    main()

@@ -59,6 +59,72 @@ theorem derivative (h : Contract o exactConversions) (r : Route m n k e)
   simp_rw [eq]
   exact ((pair_path b.x x dx).add (pair_path b.w w dw)).add (pair_path b.y y dy)
 
+def routeExpert (o : Ops m n k e) (r : Route m n k e) (x : Vec m) (w : Vec k) :=
+  let sent := pyForward o r false x w 0
+  fun j => sent.x j * sent.w j
+
+def weighted (o : Ops m n k e) (r : Route m n k e) (x : Vec m) (w : Vec k) :=
+  (pyForward o r false x w (routeExpert o r x w)).y
+
+def weightedGrad (o : Ops m n k e) (r : Route m n k e) (x : Vec m) (w : Vec k) (g : Vec m) :=
+  let y := routeExpert o r x w
+  let (sent, b) := pyTrain o r false false x w y 0 none g
+  (pyTrain o r false false x w y (fun j => b.y j * sent.w j)
+    (some (fun j => b.y j * sent.x j)) g).2
+
+theorem distributed (h : Contract o exactConversions) (r : Route m n k e)
+    (x : Vec m) (w : Vec k) (y : Vec n) {p : ℕ} (rank : Fin n → Fin p) (i : Fin m) :
+    (pyForward o r false x w y).y i =
+      ∑ a, scatter r.tokens (fun j => if rank j = a then y j else 0) i := by
+  rw [forward_correct h]
+  simp only [forward, scatter]
+  rw [Finset.sum_comm]
+  refine Finset.sum_congr rfl fun j _ => ?_
+  by_cases same : r.tokens j = some i <;> simp [same]
+
+theorem weighted_sum (h : Contract o exactConversions) (r : Route m n k e)
+    (x : Vec m) (w : Vec k) (i : Fin m) :
+    weighted o r x w i = x i * scatter r.tokens (gather r.weights w) i := by
+  simp only [weighted, routeExpert, forward_correct h, forward, exactConversions,
+    id_eq, scatter, Finset.mul_sum]
+  refine Finset.sum_congr rfl fun j _ => ?_
+  by_cases same : r.tokens j = some i <;> simp [same, gather]
+
+theorem dropped (h : Contract o exactConversions) (r : Route m n k e)
+    (x : Vec m) (w : Vec k) (g : Vec m) (i : Fin k)
+    (absent : ∀ j, r.weights j ≠ some i) : (weightedGrad o r x w g).w i = 0 := by
+  simp [weightedGrad, training_correct h, backward, scatter, absent]
+
+private theorem gather_path (r : Fin n → Option (Fin m)) (x dx : Vec m) (j : Fin n) :
+    HasDerivAt (fun t => gather r (line x dx t) j) (gather r dx j) 0 := by
+  cases h : r j with
+  | none => simpa [gather,h] using (hasDerivAt_const (0 : ℝ) (0 : ℝ))
+  | some i => simpa [gather,line,h] using
+      (((hasDerivAt_id' (0 : ℝ)).mul_const (dx i)).const_add (x i))
+
+theorem weighted_derivative (h : Contract o exactConversions) (r : Route m n k e)
+    (x dx : Vec m) (w dw : Vec k) (g : Vec m) :
+    let b := weightedGrad o r x w g
+    HasDerivAt (fun t => pair g (weighted o r (line x dx t) (line w dw t)))
+      (pair b.x dx + pair b.w dw) 0 := by
+  have adj (y : Vec n) : pair g (scatter r.tokens y) = pair (gather r.tokens g) y := by
+    rw [show pair g (scatter r.tokens y) = pair (scatter r.tokens y) g by simp [pair,mul_comm],
+      ← gather_scatter]
+    simp [pair,mul_comm]
+  simp only [weightedGrad, weighted, routeExpert, training_correct h, forward_correct h,
+    forward, backward, exactConversions, id_eq, Bool.false_eq_true, ite_false, Option.map_some,
+    Option.getD_some, adj, ← gather_scatter]
+  simp only [pair, ← Finset.sum_add_distrib]
+  refine HasDerivAt.fun_sum fun j _ => ?_
+  have step := ((gather_path r.tokens x dx j).fun_mul (gather_path r.weights w dw j)).const_mul
+    (gather r.tokens g j)
+  have zero {a} (z v : Vec a) : line z v 0 = z := by funext i; simp [line]
+  simpa only [zero, mul_add, mul_assoc, mul_comm, mul_left_comm] using step
+
+#print axioms distributed
+#print axioms weighted_sum
+#print axioms dropped
+#print axioms weighted_derivative
 #print axioms metadata
 #print axioms derivative
 
