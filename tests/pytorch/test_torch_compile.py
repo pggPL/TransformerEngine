@@ -1653,6 +1653,9 @@ _SPEC_QUANTIZERS = [
     pytest.param(_mxfp8, (64, 128), id="mxfp8"),
     pytest.param(_blockwise, (128, 256), id="fp8_blockwise"),
     pytest.param(_nvfp4, (64, 128), id="nvfp4"),
+    pytest.param(
+        lambda: NVFP4Quantizer(disable_second_level_scale=True), (128, 256), id="nvfp4_single_level"
+    ),
 ]
 
 
@@ -2027,6 +2030,168 @@ def test_te_modules_compile(module, fp8_recipe, compile_mode):
         pytest.skip("LayerNormMLP does not support backward_override, including in eager mode")
     model = _make_module(module)
     _run_module_compile_test(model, fp8_recipe, compile_mode, 64)
+
+
+@pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+@pytest.mark.parametrize("backend", ["nccl", "ub", "cublasmp"])
+def test_linear_fake_reduce_scatter_output(monkeypatch, backend):
+    """Only cuBLASMp returns the quantized GEMM result after reduce-scatter."""
+    from types import SimpleNamespace
+
+    from transformer_engine.pytorch.dynamo.custom_op import _parse_arg_type, _spec_view
+
+    layer = _make_module("Linear", bias=False)
+    real = linear_module._linear_forward_impl
+    checked = []
+    mp = backend == "cublasmp"
+    if backend != "nccl":
+        comm = SimpleNamespace(with_cublasmp=lambda: mp)
+        monkeypatch.setattr(linear_module, "using_cublasmp_backend", lambda: mp)
+        monkeypatch.setattr(linear_module, "get_ub", lambda *args: comm)
+
+        def gemm(w, x, *, ub, ub_type, extra_output, quantization_params, **kwargs):
+            assert ub is comm and ub_type == tex.CommOverlapType.RS
+            shape = extra_output.shape if mp else (32, 32)
+            y = torch.zeros(shape, dtype=extra_output.dtype, device=extra_output.device)
+            return quantization_params(y), None, None, extra_output
+
+        monkeypatch.setattr(linear_module, "general_gemm", gemm)
+
+    def check(args):
+        args = dataclasses.replace(
+            args,
+            tp_size=2,
+            parallel_mode="row",
+            sequence_parallel=True,
+            tensor_parallel=True,
+            ub_overlap_rs_fprop=backend != "nccl",
+            ub_name="fc2",
+        )
+        result = real(args)
+        specs = _spec_view(args, _parse_arg_type(type(args)).tensor_field_names())
+        out = linear_module._linear_forward_fake(specs)[0]
+        assert out.shape == result[0].shape == (16, 32)
+        assert out.is_quantized == to_tensor_spec(result[0]).is_quantized == mp
+        checked.append(True)
+        return result
+
+    monkeypatch.setattr(linear_module, "_linear_forward_impl", check)
+    monkeypatch.setattr(linear_module, "get_distributed_world_size", lambda _: 2)
+    monkeypatch.setattr(
+        "transformer_engine.pytorch.distributed.get_distributed_world_size", lambda _: 2
+    )
+    monkeypatch.setattr(torch.distributed, "reduce_scatter_tensor", lambda *args, **kw: None)
+    x = torch.randn(32, 64, dtype=torch.bfloat16, device="cuda")
+    with torch.no_grad(), te.autocast(recipe=recipe.Float8CurrentScaling()):
+        layer(x, fp8_output=True)
+    assert checked == [True]
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+@pytest.mark.parametrize("cublasmp", [False, True])
+def test_linear_fp8_dgrad_reduce_scatter_fallback(monkeypatch, cublasmp):
+    layer = _make_module("Linear", bias=False)
+    layer.ub_overlap_rs_dgrad = True
+    monkeypatch.setattr(linear_module, "using_cublasmp_backend", lambda: cublasmp)
+    x = torch.randn(32, 64, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    with te.autocast(recipe=recipe.Float8CurrentScaling()):
+        reason = layer._compile_eager_fallback_reason(
+            x,
+            skip_fp8_weight_update=None,
+            fp8_output=False,
+            fp8_grad=True,
+            is_grad_enabled=True,
+            debug=False,
+        )
+    if cublasmp:
+        assert reason is not None and "fp8_grad" in reason
+    else:
+        assert reason is None
+
+
+@pytest.mark.parametrize("block_dim", [1, 2])
+def test_linear_block_workspace_missing_columns(block_dim):
+    from transformer_engine.pytorch.module.base import _is_weight_workspace_valid
+
+    q = Float8BlockQuantizer(
+        fp8_dtype=te.DType.kFloat8E4M3, rowwise=True, columnwise=False, block_scaling_dim=block_dim
+    )
+    spec = TensorSpec(
+        shape=(128, 256), dtype=torch.bfloat16, device=torch.device("cuda"), quantizer=q
+    )
+    cached = spec.create_tensor()
+    assert _is_weight_workspace_valid(cached, q)
+    q.set_usage(columnwise=True)
+    assert not _is_weight_workspace_valid(cached, q)
+    assert not linear_module._fake_workspace_valid(spec, q)
+
+
+@pytest.mark.parametrize("row, col", _USAGE_COMBOS)
+def test_linear_nvfp4_single_level_spec(row, col):
+    q = NVFP4Quantizer(rowwise=row, columnwise=col, disable_second_level_scale=True)
+    spec = TensorSpec(
+        shape=(8, 16, 256), dtype=torch.bfloat16, device=torch.device("cuda"), quantizer=q
+    )
+    assert all("amax" not in name for name in spec.inner_names())
+    assert len(spec.create_inner_tensors()) == 2 * (row + col)
+    allocated = q.make_empty(spec.shape, dtype=spec.dtype, device=spec.device)
+    assert tuple(allocated.__tensor_flatten__()[0]) == spec.inner_names()
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+@pytest.mark.parametrize("reentrant", [True, False])
+@pytest.mark.parametrize("first", [True, False])
+@pytest.mark.parametrize("backend", ["eager", "aot_eager"])
+def test_linear_compile_recompute_cache(reentrant, first, backend):
+    from transformer_engine.pytorch.utils import is_non_tn_fp8_gemm_supported
+
+    torch._dynamo.reset()
+    layer = _make_module("Linear", bias=False)
+    x = torch.randn(32, 64, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    fp8_recipe = recipe.Float8CurrentScaling()
+
+    def run(x):
+        with te.autocast(recipe=fp8_recipe):
+            return layer(x, is_first_microbatch=first)
+
+    ref = run(x)
+    dy = torch.randn_like(ref)
+    ref.backward(dy)
+    dx, dw = x.grad, layer.weight.grad
+    layer.zero_grad(set_to_none=True)
+    x.grad = None
+    layer._fp8_workspaces.clear()
+    compiled = torch.compile(run, backend=backend, fullgraph=True)
+    y = te.distributed.checkpoint(compiled, x, use_reentrant=reentrant)
+    workspace = layer._fp8_workspaces["weight"]
+    assert workspace._scale_inv.shape == (1,)
+    if not is_non_tn_fp8_gemm_supported():
+        assert workspace._transpose.shape == (64, 32)
+    y.backward(dy)
+    torch.testing.assert_close(y, ref)
+    torch.testing.assert_close(x.grad, dx)
+    torch.testing.assert_close(layer.weight.grad, dw)
+
+
+@pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+def test_linear_compile_autocast_fp8_cache():
+    """Rebuilding an FP8 cache from its spec must preserve its logical dtype."""
+    layer = _make_module("Linear", dtype=torch.float32, bias=False)
+    fp8_recipe = recipe.Float8CurrentScaling()
+
+    def run(x, first):
+        with torch.autocast("cuda", dtype=torch.bfloat16), te.autocast(recipe=fp8_recipe):
+            return layer(x, is_first_microbatch=first)
+
+    compiled = torch.compile(run, backend="eager", fullgraph=True)
+    for first in (True, False):
+        x = torch.randn(2, 16, 64, dtype=torch.float32, device="cuda", requires_grad=True)
+        out = compiled(x, first)
+        assert out.dtype == torch.bfloat16
+        assert layer._fp8_workspaces["weight"].dtype == layer.weight.dtype
+        out.sum().backward()
 
 
 _non_2d_cases = [

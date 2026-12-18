@@ -948,12 +948,10 @@ def _is_weight_workspace_valid(
             and workspace._transpose is None
         ):
             return False
-    elif isinstance(workspace, MXFP8TensorStorage):
-        if quantizer.rowwise_usage and workspace._rowwise_data is None:
-            return False
-        if quantizer.columnwise_usage and workspace._columnwise_data is None:
-            return False
-    elif isinstance(workspace, (NVFP4TensorStorage, MXFP4TensorStorage)):
+    elif isinstance(
+        workspace,
+        (Float8BlockwiseQTensorStorage, MXFP8TensorStorage, NVFP4TensorStorage, MXFP4TensorStorage),
+    ):
         if quantizer.rowwise_usage and workspace._rowwise_data is None:
             return False
         if quantizer.columnwise_usage and workspace._columnwise_data is None:
@@ -1040,13 +1038,10 @@ def quantize_weight(
             workspace = None
 
     # FSDP gather on cached workspace
-    if (
-        workspace is not None
-        and tensor is not None
-        and fsdp_group is not None
-        and workspace.data.shape != tensor.data.shape
-    ):
-        _fsdp_gather_tensors(fsdp_group, [tensor.data.shape], workspace)
+    if workspace is not None and fsdp_group is not None:
+        shapes = [getattr(buf, "_te_fsdp_shape", None) for buf in workspace.get_data_tensors()]
+        if any(shape is not None for shape in shapes):
+            _fsdp_gather_tensors(fsdp_group, shapes, workspace)
 
     # Cache hit — update in-place and return
     if workspace is not None:
