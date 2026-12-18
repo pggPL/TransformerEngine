@@ -1,0 +1,22 @@
+<!-- Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- See LICENSE for license information. -->
+
+# RotaryPositionEmbedding metadata
+
+The extractor executes the constructor and forward for both layouts
+and for disabled, fixed and dynamic scaling. It records scalar operations,
+range construction, outer product, views, stacking or concatenation.
+`RotaryMetadata.metadata` checks the resulting frequency buffer and
+four-dimensional output against independent dense FP32 layouts. Length
+and half-width are symbolic in Lean. Python samples length 32 and width
+128, assuming the same operations for positive lengths and even widths.
+The [value proof](README.md) establishes the angle formula and channel pairing.
+
+There is no layer-specific fake implementation. `fake_real` proves that
+two operator implementations satisfying the metadata contracts agree
+on shape, strides, device, dtype and gradient flags. It assumes valid
+contiguous views and ordinary FP32 scalar promotion. The registered
+inverse frequencies and output do not require gradients. The public
+arguments are integers, so this generator has no backward call or saved
+autograd tensors. Differentiable applications of the table, manually
+trainable frequency buffers and FakeTensor dispatch are outside the proof.
