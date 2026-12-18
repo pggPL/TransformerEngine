@@ -18,11 +18,13 @@ from layers.Norms.fuser_proof_ops import Plain
 class Rows:
     def __init__(self, *shape, **_):
         self.items = [object() for _ in range(shape[0])]
+        self.storage = object()
 
     def __getitem__(self, key):
         if isinstance(key, slice):
             out = Rows(0)
             out.items = self.items[key]
+            out.storage = self.storage
             return out
         assert key == 0
         return Cell(self)
@@ -32,7 +34,9 @@ class Rows:
         return len(self.items)
 
     def clone(self):
-        return self
+        out = Rows(0)
+        out.items = self.items.copy()
+        return out
 
 
 class Cell:
@@ -143,11 +147,12 @@ def run(env, bits):
         assert hist.size(0) == (4 if c.long else 2)
         assert prev.items[:2] == hist.items[:2]
         assert (hist is prev) == (bool(c.long) == bool(c.oldLong))
+        assert (hist.storage is prev.storage) == (hist is prev)
     (hf, _, f, m), (hb, _, b, bm) = new
     assert b in ("e4m3", "e5m2") and f == "e4m3" and bm == m and hf is not hb
-    yield str(hf.size(0)), str(hf is old[0][0]).lower(), str(b == "e5m2").lower(), str(
-        bool(m)
-    ).lower()
+    yield str(hf.size(0)), str(hf.storage is old[0][0].storage).lower(), str(
+        b == "e5m2"
+    ).lower(), str(bool(m)).lower()
 
 
 if __name__ == "__main__":
