@@ -9,7 +9,7 @@ import itertools
 from pathlib import Path
 from types import SimpleNamespace as NS
 
-from abstract import B, ROOT, discard
+from abstract import B, F, ROOT, discard
 from layers.Linear.memory_support import environment, public_linear
 from layers.MHA import extract as mha
 from extract import assignment, branch, fragment, function
@@ -66,7 +66,7 @@ def collective(name, ranks):
     return call
 
 
-def project(role, norm, width, out, kw, saved):
+def project(role, norm, width, out, kw, saved, *, probe=None):
     cfg = NS(in_features=width, out_features=out, set_tensor_parallel_group=discard)
     env.update(
         divide=mha.env["divide"],
@@ -134,6 +134,8 @@ def project(role, norm, width, out, kw, saved):
         env["torch"].is_grad_enabled = lambda: True
         env["general_gemm"] = gemm
         fn.apply = apply
+        if probe:
+            probe(layer, x, options)
         result = layer.forward(x, **options)
         y, z = result if isinstance(result, tuple) else (result, None)
 
@@ -161,7 +163,7 @@ def project(role, norm, width, out, kw, saved):
     return call
 
 
-def trace(bits, p, groups, interleave):
+def trace(bits, p, groups, interleave, *, build=project, init=None, mask=None):
     c = NS(**{key: bool(v) for key, v in bits.items()})
     saved = {}
     roles = iter(("first", "kv", "row") if c.cross else ("first", "row"))
@@ -172,14 +174,12 @@ def trace(bits, p, groups, interleave):
         role = next(roles)
         assert norm == (role == "first" and c.pre)
         assert kw["parallel_mode"] == ("row" if role == "row" else "column")
-        return project(role, norm, width, out, kw, saved)
+        return build(role, norm, width, out, kw, saved)
 
     def norm(x, *args):
-        return (
-            Value(x.shape, f"(k.norm {x.term})"),
-            Value(x.shape[:1], "mean"),
-            Value(x.shape[:1], "inv"),
-        )
+        mean, inv = (Value(x.shape[:1], label) for label in ("mean", "inv"))
+        mean.dtype = inv.dtype = F
+        return Value(x.shape, f"(k.norm {x.term})"), mean, inv
 
     def norm_back(g, x, mu, inv, w, *args):
         assert x.shape == g.shape and mu.term == "mean" and inv.term == "inv"
@@ -260,6 +260,7 @@ def trace(bits, p, groups, interleave):
         tp_group=p,
         set_parallel_mode=True,
         sequence_parallel=c.sp,
+        **(init or {}),
     )
 
     def operand(length, name, term):
@@ -267,7 +268,9 @@ def trace(bits, p, groups, interleave):
         return Value((rows, H), term)
 
     x, e = operand(10, "q", "a.x"), operand(14, "kv", "a.enc")
-    result = module.forward(x, encoder_output=e, cu_seqlens_q="sq", cu_seqlens_kv="sk")
+    result = module.forward(
+        x, encoder_output=e, cu_seqlens_q="sq", cu_seqlens_kv="sk", attention_mask=mask
+    )
     y, z = result if isinstance(result, tuple) else (result, None)
     dy = operand(10, "q", "a.dy")
     assert y.shape == dy.shape
