@@ -33,3 +33,41 @@ Tensor and collective metadata semantics are assumed, including allocation
 of contiguous results and preservation of layout during communication.
 The checks exclude quantized tensors, fusion with other ops, arbitrary
 side effects of mutation on other consumers and graph admission.
+
+## Public checks
+
+[check_admission.py](check_admission.py) executes the public constructors,
+`op_forward`, `op_backward` and the dense `gather_along_first_dim` path.
+It tries explicit and default groups and both `reduce_in_backward` flags.
+The symbolic rank and row tests distinguish singletons, scalars and
+divisibility of the leading extent. [CollectiveOpsAdmission.lean](CollectiveOpsAdmission.lean)
+proves `admission_iff` and that the backward on a matching cotangent
+accepts the output dimensions and restores the original leading extent.
+On more than one rank a scalar raises IndexError in gather and RuntimeError
+in scatter. Singletons bypass both checks. A valid distributed environment,
+positive group size, compatible dense rank-local tensors, valid allocation
+and successful backend calls remain assumptions.
+
+## Per-tensor FP8
+
+[check_fp8.py](check_fp8.py) repeats the eager and compiler-fallback
+fuser traces with dense BF16-backed Float8Tensor operands, an existing
+transpose and a per-tensor inverse scale. The checkout's
+`_all_gather_fp8` gathers byte payloads, reuses the destination rank's
+scale and invalidates the transpose. Reductions run through
+`maybe_dequantize` before communication. The checks include primitive
+dtype, row count, encoding and aliasing. Allocation, `make_like`, detach
+and native dequantization are abstract. The model excludes block-scaled,
+debug and storage-only inputs and assumes compatible rank-local shapes.
+
+[CollectiveOpsFp8.lean](CollectiveOpsFp8.lean) treats a code as its
+unscaled value. `scale_iff` proves that, for a nonempty local tensor, the
+decoded gather agrees with gathering decoded inputs for **all** payloads
+iff the rank scales are identical. With two ranks, scalar entries of
+one and scales one and two, rank zero decodes the second rank's entry
+as one instead of two. This explains the shared-scale premise in the
+Python helper. The same issue affects ReduceScatter backward.
+The gather and scatter pairing theorems therefore require shared scales
+only on the side that gathers. `routes` reduces AllReduce to its existing
+shared-output theorem. These pairings use decoded values and exclude
+derivatives of rounding or scaling.
