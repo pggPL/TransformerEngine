@@ -47,6 +47,43 @@ theorem odd_example :
   · norm_num [effective]
   · decide
 
+theorem public_table {fake real : Children} (hf : Contract fake) (hr : Contract real)
+    (dim seq dev : Nat) (pct base limit factor offset : ℝ)
+    (interleaved pretrained scale : Bool) (hc : ValidConfig dim seq pct interleaved) :
+    let w := width dim pct
+    let h := frequencies (effective dim pct)
+    let run := fun k => python k seq h dev interleaved (pretrained && scale)
+    viewAccepts seq interleaved ∧ run fake = run real ∧
+    run real = (tensor [h] dev, tensor [seq, 1, 1, w + w % 2] dev) ∧
+    (run real).1.grad = false ∧ (run real).2.grad = false ∧
+    ∀ row : Fin seq, ∀ lane : Fin (w + w % 2),
+      let j := channel h lane.val interleaved
+      let index := if interleaved then lane.val / 2 else lane.val % h
+      j < h ∧ 2 * j < w ∧
+      angle seq limit factor row.val offset (effective dim pct) base j pretrained scale =
+        position seq limit factor row.val offset pretrained scale / base ^ (2 * (index : ℝ) / w) := by
+  have layout := public_layout hr dim seq dev pct interleaved (pretrained && scale) hc
+  have agree := fake_real hf hr seq (frequencies (effective dim pct)) dev interleaved
+    (pretrained && scale)
+  refine ⟨layout.1, agree.1, layout.2, agree.2.1, agree.2.2, ?_⟩
+  intro row lane
+  have bound : channel (frequencies (effective dim pct)) lane.val interleaved <
+      frequencies (effective dim pct) := by
+    rw [width_eq]
+    have positive := hc.2.1
+    have := lane.isLt
+    unfold channel frequencies
+    split
+    · omega
+    · exact Nat.mod_lt _ (by omega)
+  refine ⟨bound, ?_, ?_⟩
+  · rw [width_eq] at bound ⊢
+    unfold frequencies at *
+    omega
+  · rw [frequency, width_eq]
+    rfl
+
+#print axioms public_table
 #print axioms width_eq
 #print axioms valid_iff_python
 #print axioms exact_width

@@ -41,3 +41,9 @@ the effective width plus its remainder modulo two. For example, dimension
 six at half width yields four channels, since the width passed to arange is
 three. This describes the table generator. Applying the generated table is a
 separate operation.
+
+`public_table` combines these results at one admitted configuration.
+For every row and output channel it proves that the selected frequency
+index is in bounds, its even arange index is below the effective width,
+and the angle uses that position and frequency. The same run has agreeing
+fake and real layouts and both gradient flags are false.
