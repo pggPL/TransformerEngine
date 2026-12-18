@@ -87,6 +87,26 @@ theorem fallback (compiling : Bool) (c : Flags) (d : Dims) (other : Slot × Slot
       reference c d := by
   rw [TEFuser.unregistered, metadata]
 
+def requested (c : Reuse) : Settings :=
+  ⟨c.power, !c.override, c.power && !c.override, c.hybrid && !c.override⟩
+
+theorem fresh_iff (c : Reuse) :
+    settings c = requested c ↔ c.reset = true ∨
+      (c.oldPower = c.power ∧ (c.override = true ∨ c.oldHybrid = c.hybrid)) := by
+  rcases c with ⟨p, k, _ | _, _ | _, _ | _, _ | _, _ | _, _ | _⟩ <;>
+    simp [settings, requested]
+
+theorem stale_forward :
+    let c : Reuse := ⟨false, false, false, false, true, true, true, false⟩
+    (settings c).power = false ∧ (requested c).power = true := by decide
+
+theorem stale_backward :
+    let c : Reuse := ⟨false, false, false, false, true, false, false, false⟩
+    (settings c).hybridGrad = true ∧ (requested c).hybridGrad = false := by decide
+
+#print axioms fresh_iff
+#print axioms stale_forward
+#print axioms stale_backward
 #print axioms metadata
 #print axioms fallback
 end QuantizeChecks

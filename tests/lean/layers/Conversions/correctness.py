@@ -10,17 +10,23 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 
 from abstract import B, F, discard, load
+from layers.Conversions.correctness_recipe import cache, recipes
 from layers.Norms.fuser import context, setup
 from layers.Norms.fuser_proof_ops import Dim, Packed, Plain, Storage, observe, registered, reports
 from symbolic import check_concrete, explore, render
 
 
-def l2():
+def l2_environment():
     env = registered("L2Normalization", "l2normalization")
     env.update(jit_fuser=lambda f: f, gpu_autocast_ctx=lambda enabled: nullcontext())
     env["torch"].rsqrt = lambda x: Plain(x.shape, x.dtype)
     names = [f"l2normalization{mode}_fused" for mode in ("", "_fwd", "_backward")]
     load(env, "jit.py", names + [name + "_" for name in names])
+    return env
+
+
+def l2():
+    env = l2_environment()
 
     def run(bits, path):
         shape = (Dim("d.s"), Dim("d.k"), Dim("d.n"))
@@ -119,4 +125,4 @@ end QuantizeChecks
 
 if __name__ == "__main__":
     code = l2().replace("import Metadata", "import Metadata\nimport ExtractedConversions")
-    Path("ExtractedConversionsCorrectness.lean").write_text(code + quantized())
+    Path("ExtractedConversionsCorrectness.lean").write_text(code + quantized() + cache(recipes()))
