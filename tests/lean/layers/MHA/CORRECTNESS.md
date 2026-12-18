@@ -151,3 +151,100 @@ implementation, KV tensor updates inside DPA, RNG restoration during
 actual replay and weight workspace invalidation inside Linear remain
 child contracts. The families are separate and do not claim that every
 combination of flags can reach a native backend.
+
+## Projection construction and overlap
+
+[check_children.py](check_children.py) supplies MHA with the
+checkout's Linear and LayerNormLinear constructors. Allocation, base
+parameter registration, distributed world size, UB readiness, parameter
+reset and FP8 metadata initialization use abstract contracts. The
+extractor checks parameter and split sizes and feeds projections of the
+constructed widths into the checkout's MHA reshapes. These are width
+checks on nonempty rows. They skip native GEMM and DPA execution.
+
+[MHAChildren.lean](MHAChildren.lean) checks self and cross attention with
+12 heads, six or 12 GQA groups, width eight, hidden size 128, TP size
+one, two or three and both interleaving flags. `partitions` distinguishes
+constructor rejection, incompatible local views and compatible views.
+The profiles include RMSNorm or a bad norm name, CUDA or meta and plain
+or FP8 primary parameters. Quantized primary parameters require fused
+QKV parameters here. The regular Linear constructor forbids parameter
+splitting on meta. Self attention with pre-normalization puts the split
+in LayerNormLinear and avoids that particular guard.
+
+After construction, `view_iff` gives a mismatch exactly when TP size
+exceeds one and `set_parallel_mode` is false. For example, with two ranks,
+12 query heads and six KV groups, a self projection emits 192 channels
+but the local view has 96. This assumes no external repartitioning
+between construction and forward.
+
+A second family checks both attention kinds, both projection types,
+one or two ranks, all combinations of SP and parallel mode, the five
+overlap controls and the Userbuffers or cuBLASMp backend. `transport`
+checks when UB initialization is required, the row and column overlap
+flags, bulk suppression by explicit dgrad reduce-scatter, and the
+cuBLASMp fallback. The `active` bit means multi-rank SP with parallel
+mode set. Actual transport and backend compatibility are delegated to
+the children.
+
+[LayerNormLinear in MHA](../NormLinear/ATTENTION.md) checks two additional
+pre-normalized training profiles. It carries the FSDP2 dgrad failure and
+the unsharded cached or saved weight dtype discrepancy through the
+extracted projection and the outer MHA metadata. Run these checks with
+`--correctness NormLinear:Attention`.
+
+## Joint TP training profile
+
+[check_training.py](check_training.py) checks one common family of self
+and cross attention calls from construction through backward. It runs the
+MHA, Linear and LayerNormLinear constructors and checks the partition,
+parameters and routing against the state passed to both public projection
+forwards. For the compiled flag it intercepts each dispatched custom op
+at its argument boundary and runs the checkout's fake functions on specs.
+Eager execution uses the projection autograd functions, including context
+restoration. The argument records must agree after removing an inactive
+weight gradient store, which the compiled path omits. The compiler,
+dispatcher and device kernels are outside this check.
+
+[MHATraining.lean](MHATraining.lean) proves `TPTraining.training_iff`.
+The profile specializes MHA admission and adds the child's normalization
+guard. The extractor runs all 1,024 choices of SP, attention kind,
+pre-normalization, extra norm output, TP size two or three, six or 12 GQA
+groups, weight interleaving, layer number zero or one, first mask dtype
+and valid or invalid norm name. It checks every successful call against
+the corresponding valid-guard trace. The joint theorem relates admission
+to the observed success, public shapes, reference graph, parameter
+gradients, ordinary accumulation, distributed adjoint and metadata.
+For each projection it compares both traces to an independent description
+of outputs, saved and restored slots and gradients. This includes aliases,
+dense layout, device, BF16 payloads and local FP32 normalization statistics.
+Inactive parameter slots preserve prior gradients. The write rule assumes
+PyTorch adds each returned gradient once or initializes an empty slot.
+
+The graph uses THD with 10 query and 14 encoder rows per sequence shard,
+hidden size 128, 12 heads of width eight, fused QKV parameters, optional
+LayerNorm, a boolean second mask, and trainable BF16 parameters without
+projection bias. It excludes FP8, cache, FSDP, overlap, RoPE, Q/K norm,
+checkpointing, delayed or fused weight gradients. The distributed theorem
+uses the local tangent and adjoint contracts above. The metadata join
+requires DPA to accept the actual Q/K/V views or copies with their
+strides and supply the specified dense context and upstream gradients.
+No MHA-specific fake is registered. The compiler flag applies to the
+projections. Missing THD maximum lengths cause `_needs_eager_dpa` to
+select eager DPA. This family cannot discharge the
+different precision, cache and sharding premises of `NormLinear:Attention`.
+
+## Distributed error bounds
+
+[MHARounding.lean](MHARounding.lean) bounds one output coordinate of the
+extracted TP graph for any rank count with a chosen destination rank.
+Each local projection supplies a target contribution and an absolute
+error bound, including any inherited errors from earlier sublayers.
+An independent bound covers all-reduce or reduce-scatter. The latter
+sums contributions after taking the destination slice. `projected`
+bounds the output, the encoder gradient in cross attention, the input
+gradient without pre-normalization and the cotangent at the normalized
+activation with pre-normalization. Returning that activation adds a
+separate bound for the extra cotangent addition. The result stops before
+the norm VJP in that case. It does not derive hardware constants or
+presume a fused main-gradient buffer.
