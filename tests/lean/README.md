@@ -17,6 +17,10 @@ the checkout. Run it in an isolated environment without credentials.
 
 Use the [layer index](layers/README.md), [correctness matrix](layers/CORRECTNESS.md)
 and [memory contracts](layers/MEMORY.md) to choose individual checks.
+Run `python3 tests/lean/public_arguments.py` to check the [argument
+inventory](layers/ARGUMENTS.md) against the checkout without building Lean.
+Append a topic to limit a correctness check to its imports and its proof,
+as in `bash qa/L0_lean/test.sh --correctness DPA:Admission`.
 For example, `bash qa/L0_lean/test.sh --correctness MHA` runs the MHA value,
 backward and metadata proofs. Use `--layers MHA` for just the value suite or
 `--memory MHA` for forward and backward memory peaks. The default command

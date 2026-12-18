@@ -8,15 +8,23 @@ isolated environment. The extractors execute source from the checkout.
 
 ```bash
 bash qa/L0_lean/test.sh --correctness MHA
+bash qa/L0_lean/test.sh --correctness DPA:Admission
 bash qa/L0_lean/test.sh --correctness DPA MHA Transformer
 bash qa/L0_lean/test.sh --correctness
 TE_LEAN_CHECK_EXTRACTION=1 bash qa/L0_lean/test.sh
 ```
 
-Each named suite first checks its [value contract](README.md). Omitting
-names selects all 21 suites. The last command also runs the original Linear
+Each named suite checks its [value contract](README.md), correctness
+theorems and all of its topics. A single topic such as `DPA:Admission`
+checks only the named proof and its imports. Omitting names selects all
+21 suites. The last command also runs the original Linear
 checks, [layer composition](../Composition.lean), [memory proofs](MEMORY.md)
 and optional exhaustive comparisons for symbolic decision trees.
+
+The [public argument inventory](ARGUMENTS.md) records which parameters
+enter a model and which stay fixed or external. Check signatures alone
+with `python3 tests/lean/public_arguments.py`. The [admission matrix](ADMISSION.md)
+compares the scope of the configuration proofs with Linear.
 
 ## Reading the results
 
@@ -146,3 +154,14 @@ returned and saved slots in order, and check gradient delivery separately
 from slot geometry. Try changing an operand or a slot in an isolated copy
 to confirm the proof observes that branch. Keep any counterexample's
 profile after a fix and update its expected property.
+
+For an independent topic, add `check_<topic>.py` in the layer directory.
+Use lower-case words separated by underscores. For example, in DPA,
+`check_admission.py` emits `ExtractedDPAAdmission.lean`. Import it from
+`DPAAdmission.lean` and include `#print axioms` for the main results.
+Use `DPAAdmissionSpec.lean` for shared types if needed. Each extractor
+runs in a separate temporary directory. Put imports on their own lines.
+The runner reads imports from generated and handwritten Lean files and
+builds their local dependencies once. Choose distinct module names across
+all layers. Keep the assumptions and counterexamples in the suite's
+`CORRECTNESS.md`.
