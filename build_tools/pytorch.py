@@ -32,7 +32,7 @@ def install_requirements() -> List[str]:
         "packaging",
         "pydantic",
         "nvdlfw-inspect",
-        "nvidia-cudnn-frontend>=1.33.0",
+        "nvidia-cudnn-frontend>=1.35.1",
     ]
 
 
@@ -119,6 +119,18 @@ def setup_pytorch_extension(
 
     if bool(int(os.getenv("NVTE_WITH_CUBLASMP", 0))):
         cxx_flags.append("-DNVTE_WITH_CUBLASMP")
+
+    if bool(int(os.getenv("NVTE_USE_TORCH_STABLE_API", "0"))):
+        import torch
+        from packaging.version import Version
+
+        if Version(str(torch.__version__)).release < (2, 15):
+            raise RuntimeError(
+                "NVTE_USE_TORCH_STABLE_API=1 requires PyTorch >= 2.15 to build. "
+                f"Found {torch.__version__}."
+            )
+        # TORCH_TARGET_VERSION forbids the full-ABI headers still used by unmigrated code.
+        cxx_flags.append("-DNVTE_WITH_TORCH_STABLE")
 
     # Construct PyTorch CUDA extension
     sources = [str(path) for path in sources]
