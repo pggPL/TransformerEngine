@@ -150,13 +150,189 @@ produced all 16s in both modes. After a fix, keep the reference and the
 nonzero upstream gradient, require unconditional trace equality, and
 expect all 16s on both sides of `single_beta`.
 
+## Public constructor and dispatch
+
+`check_admission.py` executes the full Python `__init__` with abstract
+allocations and base class services. `valid_iff_python` compares the
+independent `ValidConfig` with its observed acceptance and the recipe
+policy from Linear. It keeps `ModelScope` explicit because selecting a
+precision for a recipe that lacks one lies outside these calls.
+
+- The constructor check ranges over 19 Boolean choices, including
+  invalid modes and normalization names, delayed writes with bulk
+  overlap, userbuffer readiness, missing names, indivisible dimensions,
+  malformed splits and splitting a quantized parameter. It checks shapes
+  and partition sizes on success. Representatives use 16 input features,
+  15 or 16 outputs, group size 1 or 2 and zero or two named splits.
+  The first split has 7 or 8 rows. The primary-weight flag covers the
+  constructor guard, with abstract FP8 metadata initialization.
+- `transport_correct`, `dispatch_correct` and `arguments_correct` follow
+  the constructed module to its public call boundary. These three
+  separate projections check effective TP/SP flags and cuBLASMp
+  overrides, eager fallback and cache attachment including FSDP2 and
+  GPU update controls, and tensor identities and return routing. The
+  wrapper returns an empty bias tensor when requested without bias.
+- `public_training` constructs the module, substitutes symbolic
+  parameters for the allocated shapes and reruns the public eager
+  path, including backward and delayed writes. Its 65,536 assignments
+  give the same training function as `train_iff`. The construction
+  proof directly supplies admission for those local configurations.
+
+The base module's preparation, device, initialization callbacks,
+quantizer provisioning and userbuffer registry are contracts. The
+recipe policy uses Linear's recipe constructors and support checks
+under its capability and validation assumptions. The axes above do
+not form a single Cartesian-product execution proof.
+
+## FP8 values across microbatches
+
+`check_quantized.py` independently traces the full constructor, public
+forward, eager or custom op, backward and delayed flush. In 16,384
+assignments with current scaling, BF16 parameters, trainable applied
+bias and trainable norm, `NormLinearFP8.values_iff` checks the carrier
+of every gradient, the exact computation with arbitrary quantization
+maps and the published workspace. Both cache hits and misses are
+included. A hit uses the previous matrix even if the caller changed the
+weight. The high-precision override reads the original weight and norm
+output in backward. The dequantized override uses the effective values
+of the quantized operands. Both use the incoming gradient directly.
+The residual path uses the ordinary addition contract, with
+zero-centered gamma off and the optional RMSNorm add kernel disabled.
+Custom-op execution invokes the Python implementations and context
+setup directly. Registration and compilation are separate checks.
+
+`refresh_and_accumulate` proves by induction that a fused first step and
+any finite list of later steps use the first quantized matrix throughout
+and produce the sum of all weight contributions. It feeds the returned
+workspace and final main gradient into the next call. The overwrite
+flag is off and pending writes are drained between calls. Claiming
+agreement with fresh quantization at every step additionally requires
+the quantized weight to remain stable.
+
+### Frozen-weight bias with backward overrides
+
+Within this FP8 profile the result agrees exactly when the weight
+requires a gradient or no override is selected. With frozen weights,
+normal FP8 already computes the bias reduction. Both overrides disable
+that reduction and the frozen weight skips the GEMM that would supply it.
+In the [plain reproducer](README.md#known-counterexample), use BF16
+inputs and parameters, 16 rows and 16 features and wrap the forward in
+`te.autocast(enabled=True, recipe=Float8CurrentScaling(backward_override=mode))`.
+On the RTX 5880 Ada, the bias gradient of `y.sum()` was a vector of 16s
+with `mode=None` and `None` with either `"high_precision"` or
+`"dequantized"`. After a fix require unconditional `values_iff` equality
+and retain both overrides.
+
+## FSDP2 and mixed dtype backward
+
+`check_sharding.py` uses FSDP2's contract that full unquantized parameters
+are available at the Python call, with `is_fsdp2=True`. The 2,048
+assignments per side vary input and parameter casts, norm kind, FP8,
+transpose support, differentiation of input, weight and bias, returned
+norm and both backward overrides. The bias is present. The fake and
+implementation paths run independently. `real_result` and `fake_result`
+check 19 output, save and restored slots and the five gradients.
+The outer option represents backward success. The failure case requires
+the actual exception from `general_gemm` on a missing dgrad operand.
+`lifespan` checks FP8 weight creation, recreation in backward, dgrad
+dispatch and columnwise cache clearing in order. `input_gradient_weight`
+checks the effective matrix passed to dgrad.
+
+Under the GEMM and normalization contracts, `agree_iff` isolates a
+failure when weights are FP32, activation dtype is BF16 and FP8 is off.
+The implementation drops the cast workspace in forward. No weight
+quantizer is available in backward, so dgrad receives `None`.
+This happens even when only normalization parameters require gradients.
+The fake backward still predicts tensor results. The model assumes
+successful native execution for present operands, including mixed
+dtypes. It does not assert compiler support for wrapping a sharded
+module, actual FSDP communication or numerical accuracy under casting.
+
+The following one-rank eager example ran on an RTX 5880 Ada with
+PyTorch 2.16.0a0+cba4a42aa4.nv26.12. Run in a fresh process.
+
+```python
+import tempfile
+import torch
+import torch.distributed as dist
+import transformer_engine.pytorch as te
+from torch.distributed.fsdp import fully_shard
+
+torch.cuda.set_device(0)
+with tempfile.TemporaryDirectory() as tmp:
+    dist.init_process_group("nccl", init_method=f"file://{tmp}/store", rank=0, world_size=1)
+    try:
+        m = te.LayerNormLinear(16, 16, device="cuda", params_dtype=torch.float32)
+        fully_shard(m)
+        x = torch.zeros(16, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            y = m(x)
+        y.sum().backward()
+    finally:
+        dist.destroy_process_group()
+```
+
+Forward returned BF16 shape `(16, 16)`. Backward should return a BF16
+input gradient of the same shape. It raised `RuntimeError` with
+`GEMM requested the columnwise representation, but it is unavailable.`
+`te.LayerNormMLP(16, 16)` reproduced the failure. The same calls using
+`te.Linear`, removing sharding or using BF16 parameters all completed
+both passes. After a fix, require the actual backward to succeed and
+compare all gradient slots unconditionally. If the fix retains the
+cast weight, update the slot policy accordingly.
+
+## Userbuffers and cuBLASMp
+
+`check_overlap.py` traces 512 settings per side from the constructor
+through column TP with SP. They vary norm kind, returned local norm,
+plain BF16 or current-scaling FP8, trainable or frozen weight, forward
+all-gather, direct dgrad reduce-scatter, either bulk overlap and backend.
+The input requires gradients. Bias, backward overrides, quantized user
+outputs and user gradients, the gathered residual, transpose storage,
+fusion and delay are off. `metadata` checks both outputs, eight saved
+slots and five gradients against a common reference. `gathering` and
+`reduction` check the chosen collective launches, including fallback
+from bulk dgrad to direct reduce-scatter on cuBLASMp.
+
+`values_iff` compares the projection, local norm, gradient entering
+normalization, input gradient and weight gradient against the all-rank
+sum. It assumes rank-local norm and pullback, compatible tensor
+quantization maps, GEMM and collective contracts, initialized buffers
+with matching capacities and dtypes, successful communication and
+contiguous rank chunks. The quantized GEMMs model effective values.
+This trace checks launches and dataflow, with no claim about stream
+ordering or performance.
+
+### Frozen-weight bulk overlap counterexample
+
+`no_reduction_iff` shows that the dgrad reduce-scatter is absent exactly
+when the weight is frozen, `ub_bulk_wgrad=True`,
+`ub_overlap_rs_dgrad=False` and cuBLASMp is off. The constructor accepts
+these flags. The narrower Linear proof matrix restricts bulk wgrad to
+both gradients being requested. This case is outside that matrix.
+The implementation takes a local chunk of the dgrad buffer. The weight
+GEMM that would launch the reduction is skipped. The buffer contract
+reflects `CommOverlap::get_buffer` in
+`csrc/extensions/comm_gemm_overlap.cpp`, where the local chunk is a
+rank-offset view of storage. The extractor records reduction only at
+the GEMM or collective that performs it.
+
+`two_ranks` uses one row, one input and one output feature per rank,
+ones for weights and upstream gradients and no residual or other
+overlap. The gradient delivered to normalization is 1 instead of 2.
+This is a symbolic witness under the stated buffer contract.
+It is independent of the normalization pullback and makes no claim
+about a one-feature CUDA kernel or a multi-GPU reproduction. Equal
+metadata alone cannot exclude this omission. After a fix, require
+exactly one reduction on every route and unconditional value equality.
+
 ## Contracts and limits
 
 The values proof uses real-valued GEMMs and reductions under
 `Joint.TexContracts`, the normalization and fused-add contracts in
 `NormLinearSpec.lean`, and arbitrary per-role FP8 quantization maps.
 A quantized norm is assumed to apply the input map to its ordinary output.
-There is no derivative claim for FP8 or rounding-error bound. The training
+There is no derivative claim for FP8 or rounding-error bound. The `train_iff`
 trace assumes BF16 parameters and main buffer, a previously false marker,
 an empty initial cache, and trainable normalization parameters. The
 metadata comparison uses ready local 2D matrices of compatible nonzero
@@ -170,7 +346,7 @@ views, allocator addresses or storage reuse.
 
 The proof trusts extraction, module preparation, native contracts,
 autograd routing and save/restore, and the wrapper around registered
-operators. Outside the column-parallel profile it excludes split or distributed weights, communication,
+operators. Outside explicit profile checks it excludes split or distributed weights, communication,
 offload execution, graph capture, checkpointing, debug mode, quantized
 user outputs or user input gradients, and non-current FP8 recipes.
 The compiled public observation above is a separate runtime check.
