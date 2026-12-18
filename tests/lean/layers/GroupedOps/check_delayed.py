@@ -55,15 +55,16 @@ def slots(weights, key):
 
 
 class Capture:
-    def __init__(self):
+    def __init__(self, loader=load, gemm=legacy):
+        self.loader, self.gemm = loader, gemm
         self.store = load(dict(queue=queue), "module/_common.py", ["WeightGradStore"])[
             "WeightGradStore"
         ]
 
     def methods(self, env, file, names, owner=None):
         if owner != "GroupedLinear":
-            return load(env, file, names, owner)
-        methods = load(
+            return self.loader(env, file, names, owner)
+        methods = self.loader(
             env,
             file,
             [
@@ -74,7 +75,7 @@ class Capture:
             ],
             owner,
         )
-        env["general_grouped_gemm"] = legacy
+        env["general_grouped_gemm"] = self.gemm
         original = methods["fuser_backward"]
 
         def backward(layer, ctx, g, **kw):
@@ -98,7 +99,8 @@ class Capture:
             for tensors, _ in pending.queue:
                 x = tensors[0]
                 if isinstance(x, src.Group):
-                    x.columnwise_data = x.scale_inv = x.columnwise_scale_inv = None
+                    x.columnwise_data = getattr(x, "columnwise_data", None)
+                    x.scale_inv = x.columnwise_scale_inv = None
             layer.backward_dw()
             self.after = (slots(weights, "grad"), len(events), pending.qsize())
             main = slots(weights, "main_grad")

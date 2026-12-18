@@ -151,6 +151,14 @@ class Capture:
         env["tex"].group_quantize = pack
         env["tex"].bgrad_group_quantize = bgrad
         env["tex"].group_requantize_inplace = requantize
+        alignment = 128 if self.kind == "mx" else 1
+        offsets = env["tex"].splits_to_offsets_multi
+
+        def metadata(*args, split_alignment, **kw):
+            assert split_alignment == alignment and all(n % alignment == 0 for n in src.SIZES)
+            return offsets(*args, split_alignment=split_alignment, **kw)
+
+        env["tex"].splits_to_offsets_multi = metadata
         fwd, bwd = methods["fuser_forward"], methods["fuser_backward"]
 
         def quantizer(mode, i):
@@ -159,6 +167,7 @@ class Capture:
 
         def forward(layer, ctx, x, **kw):
             layer.get_quantizer = quantizer
+            layer._resolve_split_alignment = lambda recipe, device: alignment
             if layer.single_grouped_weight:
                 layer.weight.logical_shape = (src.N * src.M, src.K)
 
