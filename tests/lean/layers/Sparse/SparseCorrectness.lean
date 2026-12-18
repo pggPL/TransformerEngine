@@ -243,6 +243,43 @@ theorem index_discrete (c : Config) (p : Bool) (total : Nat) (f : Child n) (g : 
   cases p <;> rfl
 
 
+private theorem absent (role : Bool) (name : String) (xs : Updates n)
+    (other : xs.all (fun u => u.1 == !role) = true) :
+    accumulated role name xs = 0 := by
+  induction xs with
+  | nil => rfl
+  | cons u rest ih =>
+    rcases u with ⟨index,key,g⟩
+    simp only [List.all_cons, Bool.and_eq_true, beq_iff_eq] at other
+    simp [accumulated, other.1, ih other.2]
+
+def Inactive (p : Point n) (xs : List Expr) (role : Bool) : Prop :=
+  ∀ name d g, HasDerivAt (objective p (single role name d) g xs) 0 0
+
+private theorem inactive {p : Point n} {f : Child n} (h : Adjoint f)
+    (xs : List Expr) (smooth : ∀ x ∈ xs, Smooth p f x)
+    (role : Bool) (all : xs.all (belongs (!role)) = true) : Inactive p xs role := by
+  intro name d g
+  have grad := parameter_derivative h xs smooth g role name d
+  have blank := absent role name (xs.flatMap fun x => reverse f x (g x))
+  rw [blank, show dot (0 : Vec n) d = 0 by simp [dot]] at grad
+  · exact grad
+  · rw [List.all_eq_true]
+    intro item hi
+    obtain ⟨x,hx,itemx⟩ := List.mem_flatMap.mp hi
+    exact List.all_eq_true.mp (recipients f _ x (List.all_eq_true.mp all x hx) (g x)) item itemx
+
+theorem isolated {p : Point n} {f : Child n} (h : Adjoint f) (c : Config) (l : Layout)
+    (smooth : ∀ x ∈ attentionRoots c l .aux, Smooth p f x) :
+    let (main, ctx) := pyAttention graph c l .aux hidden cu
+    Inactive p [main] true ∧ Inactive p (contextRoots ctx) false := by
+  obtain ⟨main,aux⟩ := separated c l
+  obtain ⟨first,extra⟩ := List.forall_mem_cons.mp smooth
+  exact ⟨inactive h _ (List.forall_mem_singleton.mpr first) true (by rw [List.all_cons, Bool.and_eq_true]; exact ⟨main,rfl⟩),
+    inactive h _ extra false aux⟩
+
+#print axioms isolated
+
 structure Slot where
   shape : List Int
   strides : List Int

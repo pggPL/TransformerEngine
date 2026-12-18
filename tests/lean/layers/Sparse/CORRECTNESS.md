@@ -174,3 +174,9 @@ the cuDNN backend, realization of the graph by PyTorch autograd and
 the absence of integer overflow. No numerical error bound follows
 from the real derivative. The layers have no local delayed gradient
 queue or independently compiled fake implementation.
+
+For auxiliary training, `isolated` uses the separation of parameter
+recipients in the extracted graph to prove zero directional derivative
+of the main loss in every indexer parameter direction, and conversely
+of the auxiliary loss in every main parameter direction. This covers
+the detached edges under the same smoothness and adjoint hypotheses.
