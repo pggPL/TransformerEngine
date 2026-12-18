@@ -72,7 +72,10 @@ checking arbitrary custom rotary code or available device types.
 device move and hit paths. [SparseCache.lean](SparseCache.lean) proves
 that every transition preserves frequencies, that the next shorter lookup
 on the same device reuses the table, and that compressed lookups use
-in-bounds window starts. The table builder supplies stable frequencies
+in-bounds window starts. The extracted
+`DSv4RotaryEmbedding._apply` restores the original frequencies after a
+module-wide cast. A fitting lookup on the new device can reuse them.
+The table builder supplies stable frequencies
 for the same positions, and device moves preserve values. The proof
 assumes a fixed ratio, width and frequency base across calls.
 
@@ -96,3 +99,78 @@ Assume valid prefixes, correct row assignment by repeat-interleave,
 standard broadcasting and arange semantics, and indices that fit INT32.
 The proof treats the CSA top-k values as arbitrary candidates. The child
 kernel's score ranking is a separate contract.
+
+## Derivative of the objective
+
+`Point` supplies the child evaluations and the point where derivatives
+are taken. `curve` varies the named inputs and parameters jointly along
+a real direction. Detached subexpressions keep their values at that
+point. This is the stop-gradient interpretation of an autograd graph.
+The score ranking is fixed throughout the variation.
+
+Under the local `HasFDerivAt` contracts in `Smooth`, `chain` proves
+`HasDerivAt` for the whole graph. Only active children require smoothness.
+`derivative` combines this with the adjoint theorem for any list of
+outputs, including the three extracted root lists. `parameter_derivative`
+identifies the directional derivative with the dot product against the
+accumulated gradient of one parameter or input. This is a real arithmetic
+result for a scalar objective with fixed output cotangents.
+
+## Python checks at the cuDNN boundary
+
+[check_boundary.py](check_boundary.py) extracts the predicates from
+`_validate_tensors`, `compress`, `_Compress.forward`, `select_indices`,
+`sparse_attention` and the index builder.
+[SparseBoundary.lean](SparseBoundary.lean) proves when the checks pass.
+This covers SM100/103/107, CUDA placement, contiguous operands, BF16
+activations, FP32 biases and sinks, INT32 offset vectors of equal size
+and the projected shapes. The model uses nonnegative dimensions and
+compression allocation counts. Device capability belongs to the reference
+tensor. The native kernels may have additional restrictions.
+
+The [sparse support notes](../../../../transformer_engine/pytorch/attention/sparse_attention/README.md)
+require a complete block in each sequence. This is a caller obligation.
+With valid headers, positive lengths and the exact maximum supplied,
+`packed_gap` proves that the Python packed helper accepts a batch outside
+this requirement exactly when a short sequence and a complete sequence
+coexist. `short_sequence` gives lengths `[1,2]`, ratio 2 and prefix
+`[0,1,3]`. The extracted helper produces compressed prefix `[0,0,1]` and
+capacity 1. `minimal` proves the lower bounds of two sequences, three
+tokens and ratio two under these assumptions. This is a difference
+between host checks and the documented support domain. The test stops
+before calling cuDNN.
+
+## Joint guarantee and comparison with Linear
+
+[SparseBoundary.lean](SparseBoundary.lean) interprets the extracted
+attention program as a sequence of checks on its main and optional
+indexer paths. `calls_exact` checks the projected widths, overlap flags,
+top-k limit, ratio, sequence bounds and attention choice. On dense
+prepared tensors with the stated shapes, `public_iff` characterizes the
+combined host predicates by `ValidConfig`, device and activation support,
+and a nonempty batch. `supported_short` shows why a caller still needs
+the per-sequence length condition.
+
+`Sparse.Joint.end_to_end` uses that same request for constructor wiring,
+admission, output metadata, values and gradient delivery. Its domain
+requires positive lengths with an accurate maximum, a complete window
+per sequence, equal lengths in the unpacked case and a ratio of 2, 4
+or 128. `compressor` and `indexer` give corresponding statements for
+standalone calls, with the caller providing valid views, lengths and
+row counts. The graph interprets a projection split as a channel offset
+and width. `projection` proves that interpretation satisfies the slice
+contract. Then `Realizes` relates the extracted and reference values,
+metadata traces and the derivative of the reference objective to the
+updates from the extracted graph. Metadata agreement assumes matching
+child operators and the real shapes specified above.
+
+`examples` supplies SBHD HCA and packed CSA requests with 128 tokens.
+`consistent` exhibits a mathematical child interpretation satisfying the
+derivative assumptions for arbitrary input values. This establishes
+nonemptiness of the model. The projection used as a witness is not a
+model of a cuDNN kernel. As with Linear, child arithmetic remains a
+contract. Additional obligations here include valid sequence data,
+the cuDNN backend, realization of the graph by PyTorch autograd and
+the absence of integer overflow. No numerical error bound follows
+from the real derivative. The layers have no local delayed gradient
+queue or independently compiled fake implementation.
