@@ -3,6 +3,10 @@
 
 # MultiheadAttention backward and metadata
 
+[Packed cross attention](ATTENTION.md) joins the three public projections
+with the DPA child on one FP16 profile. It also checks the derivative
+along simultaneous input and parameter curves.
+
 `backward_adjoint` pairs an arbitrary output cotangent with the JVP of
 the Python graph in [extract.py](extract.py). The result equals the pairing
 of [backward](MHACorrectness.lean) with the input and parameter directions.

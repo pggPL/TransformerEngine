@@ -51,6 +51,41 @@ native support query, graph execution and autograd services use contracts.
 In particular, the witness assumes native support. The independent
 projections below vary more settings, each under its own preconditions.
 
+## MultiheadAttention projection
+
+[check_projection.py](check_projection.py) reads the constructor and
+forward arguments emitted by [MHA](../MHA/check_attention.py) for one
+packed cross-attention profile. It checks shapes, strides, dtype and
+operand roles against the DPA tensors and supplies the full call to the
+checkout's DPA. It checks both eager fallback predicates and the identity
+of the packed tensor received by the fused child. The native F16 plan
+is assumed available. The outer projection and its local derivatives
+are covered by [MHA:Attention](../MHA/ATTENTION.md).
+
+[DPAProjection.lean](DPAProjection.lean) checks that the eager and
+compiled logical results at this packed KV boundary equal the separate
+Q/K/V result of the matching joint profile. `public_contract` supplies
+the value and adjoint on all three logical inputs. `slots` checks the
+43 metadata entries under the packed layout, with `boundary` exposing
+the Q, packed KV gradients and the flattened context. `packed_gradient`
+checks the dense strides and applies the packed alias criterion to the
+eager split reconstruction on those storage views. This profile fixes
+FP16 BSHD, two sequences of length 128, H = 8, G = 4 and D = 64 on one
+rank. It has no dropout, bias, sink or replay. It requires the same
+native operator after logical unpacking. THD tensor- and sequence-parallel
+profiles in MHA have separate preconditions.
+
+`ports` is quantified over independent Q, K, V and dContext values.
+The query and encoder projections have the same flattened width in this
+profile. The extractor checks their distinct roles as well as both
+length-vector identities. MHA supplies the actual output projection's
+input gradient for dContext. The DPA backward receives the matching
+per-head view of that tensor. Its returned dQ and the joined dK and dV
+are the incoming cotangents of the query and encoder projections.
+This composition assumes that flattening preserves the pairing, that
+joining K/V is adjoint to their split, and that the native backward
+implements the local attention adjoint at the saved inputs.
+
 ## Public admission and caching
 
 [check_admission.py](check_admission.py) executes the constructor and
@@ -225,6 +260,12 @@ constructor, `_prepare_inputs` and allocations through `fused_attn_fwd` and
 functions and `TensorSpec.create_tensor`. A third path runs real tensors
 through setup with the attributes returned by fake forward, as required
 by the [registration helper](../../Registration.lean).
+
+The DPA traces read the seven gradient slots in the order Q, K, V, bias,
+offset, packed QKV and packed KV. Run `--correctness DPA` or the full
+suite to check this order against the checkout's actual registration
+using [registration.py](../../registration.py) and `Registration.backward`.
+The individual `DPA:Projection` and `MHA:Attention` targets assume this order.
 
 ## Metadata
 
