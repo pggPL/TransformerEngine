@@ -73,6 +73,48 @@ theorem concerns ideal real arithmetic with positive keep probability.
 It does not verify CUDA numerics, RNG generation, gradient storage,
 autograd scheduling or the implementation of a child's backward.
 
+## MLP pullback and frozen FC2
+
+`check_pullback.py` traces the public encoder and residual helper for
+64 flag assignments. It marks the incoming MLP tensor, including its
+skip alias, as an independent input and records the child output, bias
+broadcast and normalized residual in that expression. It runs the public
+child dispatch and then its [symbolic eager operator](../NormMLP/README.md)
+with the selected flags. The trace covers both fusion choices, each weight's
+trainability, bias on and off, and both serial skip connections. Parallel
+attention uses the legal pre-normalization skip. This duplicates some
+assignments. The profile uses LayerNorm, ReLU, no output norm, checkpoint,
+dropout, path masking, sharding, accumulation or delay.
+
+`Pullback.pullback_iff` proves the directional derivative of this extracted
+block with a separate attention tangent in parallel mode. It binds the
+normalized cotangent to the residual path, sums the returned bias cotangent
+across tokens, and uses the actual MLP backward theorem. It assumes
+the MLP norm and activation derivative contracts, exact GEMMs, fixed frozen
+weights and a linear perturbation at this boundary. In a bad configuration
+the predicted derivative is correct only when the missing bias term pairs
+to zero with the chosen direction. `missing_iff` locates the missing
+parameter gradient exactly at enabled bias with parallel attention and
+frozen FC2. This violates the local adjoint contract assumed above.
+
+```python
+import torch
+import transformer_engine.pytorch as te
+
+m = te.TransformerLayer(64, 128, 4, activation="relu", bias=True,
+                        parallel_attention_mlp=True, hidden_dropout=0,
+                        attention_dropout=0, params_dtype=torch.bfloat16)
+m.layernorm_mlp.fc2_weight.requires_grad_(False)
+x = torch.arange(64, device="cuda", dtype=torch.bfloat16).repeat(16, 2, 1)
+m(x.requires_grad_()).sum().backward()
+print(m.layernorm_mlp.fc2_bias.grad)
+```
+
+On an RTX 5880 Ada this printed `None`. Both serial controls and the
+trainable parallel control returned 64 copies of 32. After a runtime
+fix the target is delivery in all enabled-bias cases and an unconditional
+directional derivative under the same kernel contracts.
+
 ## Metadata
 
 Neither class has its own custom fake implementation. `Shapes.transformer_metadata`
