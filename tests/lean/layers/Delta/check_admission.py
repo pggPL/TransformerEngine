@@ -161,7 +161,7 @@ class Dim(int):
         return Dim(self.decide, f"({self.term} / {self.fmt(other)})")
 
 
-def checkout():
+def checkout(*, float32="f", float16="h", bfloat16="b"):
     class Module:
         def __call__(self, *args, **kw):
             return self.forward(*args, **kw)
@@ -171,9 +171,9 @@ def checkout():
             nn=NS(Module=Module),
             cuda=NS(),
             Tensor=Tensor,
-            float32="f",
-            float16="h",
-            bfloat16="b",
+            float32=float32,
+            float16=float16,
+            bfloat16=bfloat16,
             int32="i",
         ),
         contextmanager=contextmanager,
