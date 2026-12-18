@@ -11,6 +11,11 @@ fixed. The proof composes three local adjoint laws with
 [projection_correct](MLA.lean). Encoding and output quantization use
 straight-through derivatives. The projection uses the encoded activation.
 This idealization excludes rounding and the derivative of discrete codes.
+It also treats projection backward as a linear map of its cotangent.
+Actual quantization of that cotangent need not be linear. The in-place
+rotary backward assumes exclusive access to its writable tensor. If
+`dq.reshape(...).contiguous()` aliases `dq`, no other reader may depend
+on its earlier contents.
 For fused or delayed weights the theorem requires the committed increment
 after draining to be the child's logical gradient. The trace checks the
 queue pop and destination of the GEMM. It does not prove a native write.
