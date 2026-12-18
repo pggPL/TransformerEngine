@@ -67,6 +67,18 @@ theorem block_read (h : ∀ t, old = some t → Valid freq t)
   rw [view]
   exact ⟨within,bound,hv s _ (Nat.lt_of_lt_of_le within (Nat.le_trans bound cap))⟩
 
+theorem precision_preserved (cast : α → α) :
+    transfer old device cast = old.map (fun t => { t with device }) := by
+  cases old <;> rfl
+
+theorem hit_after_cast (cast : α → α) (t : Table α) (fits : seq ≤ t.capacity) :
+    let lookup := python freq (transfer (some t) device cast) seq device ratio
+    lookup.built = false ∧ lookup.moved = false ∧ lookup.state.values = t.values := by
+  rw [precision_preserved, cache_step]
+  simp [expected, fits]
+
+#print axioms precision_preserved
+#print axioms hit_after_cast
 #print axioms cache_step
 #print axioms cache_valid
 #print axioms cache_reuse

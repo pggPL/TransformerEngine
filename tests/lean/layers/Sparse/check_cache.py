@@ -84,6 +84,33 @@ def branch(empty, growing, moving):
     )
 
 
+def transfer(empty):
+    c, s = (None, None) if empty else pair(Dim("t.capacity"), Device("t.device"), "t.values")
+    inst = NS(cos=c, sin=s)
+
+    def generic(fn):
+        if inst.cos is not None:
+            inst.cos, inst.sin = fn(inst.cos), fn(inst.sin)
+
+    def convert(tab):
+        return Table(tab.shape[1], "device", tab.sine, "(fun s i => _cast (t.values s i))")
+
+    method = load(
+        dict(super=lambda: NS(_apply=generic)),
+        "attention/rope.py",
+        ["_apply"],
+        "DSv4RotaryEmbedding",
+    )["_apply"]
+    assert method(inst, convert) is inst
+    if empty:
+        assert inst.cos is inst.sin is None
+        return "none"
+    c, s = inst.cos, inst.sin
+    assert (c.sine, s.sine) == ("false", "true") and c.shape == s.shape
+    assert c.device == s.device and c.source == s.source
+    return f"some ⟨{c.shape[1]}, {c.device}, {c.source}⟩"
+
+
 Path("ExtractedSparseCache.lean").write_text(
     f"""import SparseCacheSpec
 
@@ -97,6 +124,11 @@ def python {{α : Type}} (freq : Bool → Nat → α) (old : Option (Table α))
     if t.capacity < seq then {branch(False,True,False)}
     else if t.device ≠ device then {branch(False,False,True)}
     else {branch(False,False,False)}
+
+def transfer {{α : Type}} (old : Option (Table α)) (device : Nat) (_cast : α → α) : Option (Table α) :=
+  match old with
+  | none => {transfer(True)}
+  | some t => {transfer(False)}
 
 end Sparse.Cache
 """
