@@ -45,3 +45,35 @@ prefix. References track object identity at the compute boundary. The
 proofs exclude arbitrary storage views, offload, compiler internals, kernel
 numerics and unmodeled quantization recipes. See [MEMORY.md](MEMORY.md)
 for lifetime assumptions.
+
+## Public admission and gradients
+
+`--correctness Activations:Admission` traces all 19 constructors and
+standalone `forward` calls through the checkout's transient OperationFuser.
+The fuser runs real registration with an abstract dispatcher, selects the
+custom implementation or eager fallback and invokes the Python autograd
+backward. `valid_iff_python` combines constructor and call projections for
+the same class. The probes vary the number of extras, gate shape, effective
+dtype for unscaled kernels, compiled contiguity guard, unexpected kwargs,
+recompute option and positivity of the SiTU and tanh scales. Nonpositive,
+infinite and NaN representatives must produce the same decisions.
+
+`public_gradients` checks how the gradient frontier depends on the primary
+and extra input requests, which gradients are returned before filtering,
+input-cache aliases, custom backward selection with and without offload,
+and protection of the caller's tensors from eager clearing. These traces
+use FP32, default valid coefficients, compatible blocks, dense inputs and
+faithful tensor retention. Cached tensors represent an effective FP8
+round trip. Offload hooks and warnings have no effect. The separate
+projections do not enumerate products of arbitrary Python argument values
+or check the regrouped MLP implementation.
+
+## Block quantization
+
+`--correctness Activations:Recipes` compares 4,056 real and fake pairs for
+neighboring GEMM stages using the same [block variant](../../blocks.py).
+It checks the output and gradient roles, interleaving fallback, saved
+operands and distinct per-tensor cache. These BF16 profiles vary FP32 or
+quantized input and quantized incoming gradient independently. They assume
+support for the selected native output quantizers and compatible shapes.
+Kernel availability and quantization error are outside this result.
