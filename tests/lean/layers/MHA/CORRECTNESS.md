@@ -54,9 +54,10 @@ paths. It supplies symbolic GEMMs, normalization, DPA and collectives.
 The incoming DPA gradient comes from the actual output projection backward.
 The DPA pullback returns packed projection gradients in the same lane order
 as the forward. Python checks channel indices, head counts and local weight
-gradient shapes.
+gradient shapes. Each weight-gradient GEMM must consume the activation
+expression used by its forward GEMM, including any repeated gather.
 
-[MHAParallel.lean](MHAParallel.lean) checks three properties.
+[MHAParallel.lean](MHAParallel.lean) checks the following properties.
 
 * `shapes` recovers the rows and width of output, optional normalization,
   hidden and encoder gradients and the cotangent at the normalization
@@ -76,6 +77,14 @@ gradient shapes.
   shards. Without SP it counts a replicated output once, requiring replicated
   input directions and main output cotangents. The optional normalization
   cotangent contributes at the selected rank.
+* `parameter_routes` and `training_adjoint` add arbitrary simultaneous
+  directions for row, first and optional KV weights and for normalization
+  gamma and beta. Each `Pull` closes over a fixed forward activation.
+  `Trainable` specifies the local JVP with those parameter directions and
+  its dual pairing. Sharded weights contribute at every rank. Normalization
+  contributes at one rank for replicated TP and at all ranks for SP, with
+  shared directions for shared parameters. This accounts for parameter
+  contributions before an external optimizer or data-parallel reduction.
 
 The 128 traces use two or three ranks, 12 heads of width eight, 6 or 12
 KV groups, both fused projection orders, self and cross attention, TP with
@@ -85,5 +94,60 @@ Lean formulas generalize the row arithmetic to divisible token counts and
 the pairing to any inhabited finite rank group. The extraction trusts
 the fixed shape profiles for Python branching. It omits projection bias,
 Q/K normalization, RoPE, FP8, overlap, checkpointing and compiler dispatch
-in these distributed traces. Parameter adjoints are covered separately by
-the single-rank proof above.
+in these distributed traces. The distributed DPA child has no trainable
+parameters in this profile.
+
+## Public checks
+
+[check_admission.py](check_admission.py) runs the constructor with symbolic
+head, GQA and rank divisibility tests, the checkout's `divide` and the
+actual lists of attention kinds and bias modes. The effective rank count
+uses the group when present. Omitting the GQA count defaults to the head
+count. Omitting the layer number defaults to one. The explicit layer
+number may be any integer. `shared_norm_iff` distinguishes the shared
+parameter-free L2 module from separate RMSNorm and LayerNorm modules.
+
+[MHAAdmission.lean](MHAAdmission.lean) proves `admission_iff` for these
+checks and the checks before the first projection. Scope assumes positive
+effective ranks, heads and group count, specified positive head width,
+valid child constructors and a default window. The constructor tracer
+records divisibility and positivity predicates on the passing path.
+The forward profiles try default and overridden masks, seven standard
+mask names and an invalid name, a policy sentinel, and absent or two
+independently typed masks. The two Booleans record equality with the
+Boolean dtype. The Q/K norm profiles cover no norm, the three supported
+names and an invalid name. Unrecognized names are represented by the
+invalid case. The checks do not imply that projections, cache, backend,
+dtype or head layouts are supported by the children.
+
+## FP8 boundaries, cache and replay
+
+[check_boundaries.py](check_boundaries.py) follows the checkout's
+forward and `_update_output_quantizer_roles`. It starts the four edges
+with stale role markers, checks every consumer and name, and records the
+state at capability negotiation and at the projections. The recipe
+profiles vary enablement, attention and whole-MHA flags, scaling class,
+custom recipe, RoPE and an explicit recipe override. The current/MX
+flags represent effective capabilities. When negotiating, the initial
+recipe reports different flags from the DPA child so bypassing that
+child is observable. Overrides select delayed, current or MX scaling.
+
+[MHABoundaries.lean](MHABoundaries.lean) proves the independent policy
+for QKV output, DPA output, projection dgrad and all four roles. Enabled
+whole-MHA custom recipes preconfigure roles before negotiation.
+`roles_iff` characterizes when these roles coincide with the payload
+choices. Under current or MX scaling an edge may have a role despite a
+non-FP8 payload. RoPE always excludes an FP8 QKV projection output.
+
+A second family runs without FP8 and varies inference, cache presence,
+checkpoint, padded lengths, RoPE, Q/K RMSNorm and CPU offload. `cache`
+checks allocation only on an inference miss, sequence offsets and padded
+lengths for both rotations, packed eligibility and replay request.
+Both families exercise self and cross attention with four heads/groups,
+width eight, THD format, optional centered pre-RMSNorm, both accumulation
+flags and all three first-microbatch values. Python checks forwarding
+those controls and the cache object. Child backend selection, role
+implementation, KV tensor updates inside DPA, RNG restoration during
+actual replay and weight workspace invalidation inside Linear remain
+child contracts. The families are separate and do not claim that every
+combination of flags can reach a native backend.
