@@ -150,6 +150,59 @@ produced all 16s in both modes. After a fix, keep the reference and the
 nonzero upstream gradient, require unconditional trace equality, and
 expect all 16s on both sides of `single_beta`.
 
+## Combined training theorem
+
+`NormLinearJoint.certified_iff` quantifies over one request, input,
+weight, incoming gradients, existing main buffer and child contracts.
+`check_joint.py` obtains values and metadata from the **same execution**
+of the full constructor, public forward, selected backward and optional
+`backward_dw()`. The 8,192 assignments cover both norms, returned local
+norm, optional applied bias and its trainability, input and weight
+differentiation, current-scaling FP8 or plain BF16, compile request,
+fusion, delay, overwrite, and the first, later or unspecified microbatch.
+When both microbatch flags are set the first flag takes precedence.
+
+For an admitted request, `Certified` combines the following conclusions.
+
+- The observed API dispatch agrees with the admission theorem.
+  Fusion or delay selects eager execution even on a compile request.
+- All 24 boundary slots match the reference at the same dimensions
+  as the value expressions. This includes absent raw weight or bias
+  gradients when a side effect delivers them. If a custom op was
+  selected, both the independent implementation trace and the fake
+  trace agree with that observation.
+- Values and gradient destinations agree with the state specification.
+  Draining an arbitrary previous FIFO after this submission gives
+  the logical update, assuming no outstanding work for an immediate
+  write. For plain precision the recovered gradient is a directional
+  derivative under the normalization contract and frozen directions.
+
+Within this joint domain the conjunction holds exactly outside the
+plain trainable-bias, frozen-weight case. `witnesses` supplies both
+successful paths and an admitted failure under the same child contracts.
+The joint result uses an initially empty cache, trainable normalization
+parameters, BF16 parameters and activations, no transpose storage,
+no returned input or bias, no zero-centering, no override and one rank.
+The additional axes below have separate proofs.
+
+### Accumulated weight gradient
+
+`NormLinearJoint.main_grad_error` uses the extracted `step` for a fused
+first microbatch and any finite list of later ones. An immediate write
+requires an empty FIFO. With delayed writes, the proof drains earlier
+work in order before applying the first overwrite and later additions.
+The result bounds each entry's error against the exact sum of weight
+gradients on the operands passed to GEMM, including the input and
+gradient quantization maps when selected. The bound is the sum of the
+supplied per-call error budgets. It does not bound the quantization
+error relative to ordinary BF16 training.
+
+`NormRounding.error` uses Linear's `Joint.main_grad_error`. It builds a
+valid sequence of weight updates from the two GEMM operands. Other
+fields of the auxiliary Linear requests are unused by this projection.
+The proof checks the extracted reset and accumulation expressions,
+without requiring exact GEMMs or exact fused additions.
+
 ## Public constructor and dispatch
 
 `check_admission.py` executes the full Python `__init__` with abstract
@@ -224,6 +277,11 @@ with `mode=None` and `None` with either `"high_precision"` or
 and retain both overrides.
 
 ## FSDP2 and mixed dtype backward
+
+[Attention](ATTENTION.md) composes the FSDP2 metadata and failure
+criterion with the extracted pre-normalized MHA input projection for
+self and cross attention. It also covers mixed-precision cache and
+saved-weight metadata without sharding.
 
 `check_sharding.py` uses FSDP2's contract that full unquantized parameters
 are available at the Python call, with `is_fsdp2=True`. The 2,048
@@ -326,13 +384,127 @@ about a one-feature CUDA kernel or a multi-GPU reproduction. Equal
 metadata alone cannot exclude this omission. After a fix, require
 exactly one reduction on every route and unconditional value equality.
 
+The constructor of `te.Linear` accepts this combination too.
+`initialize_ub` in `module/base.py` documents the default
+`fc1_wgrad` bulk reduce-scatter communicator, a matching bulk
+`fc1_dgrad` configuration and `with_cublasmp=False`. Use a valid
+`fc1` buffer name, `parallel_mode="column"` and
+`sequence_parallel=True` with an actual TP group. Delay is off.
+The public constructors and forward checks do not require a trainable
+weight here. The restriction on requesting both gradients belongs to
+the narrower Linear proof matrix. The overlap arguments are not
+individually documented by the layer docstrings, so these checks
+establish source acceptance under those communication assumptions.
+
+The same extractor runs the separate `te.Linear` constructor, eager
+autograd, custom implementation and fake path over 128 settings per
+route. `linear_routes` compares reductions with LayerNormLinear.
+`linear_values_iff` and `linear_eager` compare the forward result, input
+gradient and optional weight gradient. `linear_counterexample` proves
+that Linear returns the same unreduced 1 in place of 2 directly as its
+input gradient. This is separate from the missing bias reduction.
+After a fix in either module, preserve each path's arithmetic reference.
+
+## Recompute and block recipes
+
+`check_replay.py` runs the constructor, two calls inside the actual
+`activation_recompute_forward` contexts and the recompute backward.
+The same module passes its published workspace from one call to the
+next. An optional earlier no-grad call with `is_first_microbatch=True`
+primes the cache. A reentrant original call disables gradient tracking.
+The public wrapper routes to the custom op on both passes. The real and
+fake runs use separate instances and execute the Python setup and
+unpacking independently.
+
+Each side covers 14,336 assignments. The 14 choices are current scaling
+and the 13 block recipes in Linear's `blocks.py`, including MXFP8, MXFP4
+and NVFP4 variants. Ten flags vary the kind of norm and its return, weight
+training, cache use, first or later microbatch, priming, reentrancy,
+non-TN support and backward precision. Input gradients are requested,
+bias and parallelism are off, and parameters and activations are BF16.
+The dimensions represent compatible, aligned sizes. Initialization,
+recipe availability and base metadata restoration are assumed. The
+first forward's checkpoint storage and the PyTorch checkpoint engine
+are outside this comparison.
+
+The extractor compares each quantized slot's shape, strides, dtype,
+device, role and ordered physical buffers with a separately allocated
+format from Linear's layout contracts. It rejects unrecognized or
+ambiguous layouts. Lean's `real_result` and `fake_result` check the
+three outputs of each pass, eight saves and five gradients. The
+`native` table instantiates the format symbols for each recipe.
+This concerns metadata under the allocation contracts, with no claim
+about the numeric values after stochastic rounding.
+
+`primary` covers another 14,336 assignments per side with the same
+recipes. It substitutes an already quantized weight, provisioned for
+both GEMM directions, into the constructed module. It checks outputs,
+eight saved slots and five gradients during training. Both saved
+weight references alias the parameter and no new cache is published.
+For inference there are no saves or gradients. In that case the
+quantized-output request is included for all recipes except MXFP4 and
+the three row-scaled NVFP4 variants, following Linear's output profile.
+The other switches cover RMSNorm, optional local norm, weight
+differentiation, first, later or unspecified microbatch, non-TN support
+and backward overrides. Construction of the primary parameter itself
+and native format support are assumptions.
+
+### 2D block-weight cache counterexample
+
+`NormLinearReplay.parity_iff` identifies the discrepancy precisely for
+2D block-scaled weights, a cached later microbatch, ordinary backward
+precision and either a reentrant pass or a primed cache. A previous
+no-grad forward produces rowwise data. Training now requests both
+directions. The implementation rejects that workspace and creates a
+replacement. The fake path assumes that columnwise buffers can be
+reconstructed and keeps the original workspace. On a reentrant replay
+`alias_divergence` proves that saved weight slot 1 aliases the new
+output in the implementation and the old input in the fake path.
+`warm_divergence` checks the extra output on the first tracked pass.
+
+This smaller CPU check ran with the real storage class and no kernels.
+
+```python
+import torch
+from transformer_engine.pytorch.dtype import DType
+from transformer_engine.pytorch.tensor.float8_blockwise_tensor import Float8BlockQuantizer
+from transformer_engine.pytorch.dynamo.tensor_spec import TensorSpec, to_tensor_spec
+from transformer_engine.pytorch.module._common import fake_workspace_valid
+from transformer_engine.pytorch.module.base import _is_weight_workspace_valid
+
+q = Float8BlockQuantizer(DType.kFloat8E4M3, rowwise=True, columnwise=False, block_scaling_dim=2)
+ws = TensorSpec((128, 128), torch.bfloat16, q, device=torch.device("cpu")).create_tensor()
+q.set_usage(columnwise=True)
+print(_is_weight_workspace_valid(ws, q), fake_workspace_valid(to_tensor_spec(ws), q))
+```
+
+The check printed `False True`. Both validators returned false for a
+row-only 1D weight and true for a 2D weight with both buffers.
+This establishes a disagreement at the workspace decision. No GPU
+execution or compiler failure is claimed for block scaling. After
+reconciling cache validity, use one policy for both proofs and require
+unconditional parity.
+
+## Comparison with Linear
+
+The axes in [LinearConfig](../../LinearConfig.lean) provide a checklist.
+The combined theorem above has a smaller domain than those blocks.
+
+| Scope | Status for LayerNormLinear |
+|---|---|
+| Source-backed | Joint admission, routing, values, derivatives, metadata and gradient accumulation on the local domain. Separate projections check column TP/SP, overlap, FSDP2, overrides, replay, warm caches and block formats. |
+| Inapplicable | The constructor rejects row parallelism. This module has no Linear `save_original_input` option. |
+| Counterexamples | Frozen-weight bias, gathered residual, bulk wgrad overlap, mixed-dtype workspace, mixed-dtype FSDP2 and 2D cache replacement have separate failure criteria above. |
+| Limits | The 18-recipe admission check does not imply execution for each recipe. The block-layout comparison needs concrete storage contracts and covers 14 recipes. Manual sharding, retained communicators, offload, split parameter updates and arbitrary combinations of these axes are outside the joint proof. |
+
 ## Contracts and limits
 
 The values proof uses real-valued GEMMs and reductions under
 `Joint.TexContracts`, the normalization and fused-add contracts in
 `NormLinearSpec.lean`, and arbitrary per-role FP8 quantization maps.
 A quantized norm is assumed to apply the input map to its ordinary output.
-There is no derivative claim for FP8 or rounding-error bound. The `train_iff`
+There is no derivative claim for FP8. The only rounding bound concerns
+the accumulation described above. The `train_iff`
 trace assumes BF16 parameters and main buffer, a previously false marker,
 an empty initial cache, and trainable normalization parameters. The
 metadata comparison uses ready local 2D matrices of compatible nonzero

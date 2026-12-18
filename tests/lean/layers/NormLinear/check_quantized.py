@@ -22,8 +22,8 @@ NAMES = (
 ).split()
 
 
-def capture(env, scope, flags):
-    settings = dict(flags, fp8=True, bias=True, trainB=True, cache=flags["first"] or flags["later"])
+def train_step(env, scope, flags):
+    settings = dict(flags, cache=flags["first"] or flags["later"])
     c, model, x = public.fresh(env, scope, settings, layer.configure)
     eager = env["_LayerNormLinear"]
     torch = env["torch"]
@@ -82,7 +82,7 @@ def capture(env, scope, flags):
         dg.term,
         option(dt),
         option(dw),
-        option(db),
+        option(db if b.requires_grad else None),
         option(w.grad),
         option(b.grad),
         before,
@@ -98,7 +98,9 @@ def emit():
     if not __debug__:
         raise RuntimeError("The extractor requires Python assertions")
     env, scope = public.setup()
-    terms, count = explore(FLAGS, lambda flags: capture(env, scope, flags))
+    terms, count = explore(
+        FLAGS, lambda flags: train_step(env, scope, dict(flags, fp8=True, bias=True, trainB=True))
+    )
     print("LayerNormLinear FP8 values", count, "paths", flush=True)
     nf, nb, *fields = map(render, terms)
     body = "\n    ".join(f"{key} := {v}" for key, v in zip(NAMES, fields, strict=True))
