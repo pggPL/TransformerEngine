@@ -406,10 +406,10 @@ class NVFP4Quantizer(Quantizer):
                 tuple(self.get_scale_shape(shape, columnwise=True)),
                 torch.uint8,
             )
-        if self.rowwise_usage:
+        if self.rowwise_usage and not self.disable_second_level_scale:
             amax_rowwise_shape = (math.prod(shape[:-1]),) if self.row_scaled_nvfp4 else (1,)
             specs["_amax_rowwise"] = (amax_rowwise_shape, torch.float32)
-        if self.columnwise_usage:
+        if self.columnwise_usage and not self.disable_second_level_scale:
             amax_columnwise_shape = (shape[-1],) if self.row_scaled_nvfp4 else (1,)
             specs["_amax_columnwise"] = (amax_columnwise_shape, torch.float32)
         return specs

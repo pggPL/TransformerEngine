@@ -7,6 +7,7 @@
 import ast
 import copy
 import dataclasses
+import math
 import queue
 import weakref
 from contextlib import nullcontext
@@ -44,6 +45,20 @@ class Tensor:
 
     def contiguous(self):
         return self
+
+    def size(self):
+        return self.shape
+
+    @property
+    def _dtype(self):
+        return self.dtype
+
+    def clone(self):
+        return Tensor(self.shape, self.dtype, self.device)
+
+    def reshape(self, rows, width):
+        assert rows == -1 and width == self.shape[-1]
+        return Tensor((math.prod(self.shape[:-1]), width), self.dtype, self.device)
 
     def to(self, dtype):
         return Tensor(self.shape, dtype, self.device)
@@ -99,8 +114,17 @@ def make_env():
 
     class Storage(Tensor):
         _INNER_TENSORS = (("_data", None), ("_transpose", None), ("_scale_inv", None))
+        _fp8_dtype = "e4m3"
 
-        def __init__(self, x, q):
+        def __init__(self, x=None, q=None, **buffers):
+            if buffers:
+                self._data = buffers["data"]
+                super().__init__(self._data.shape, buffers["fake_dtype"])
+                self._quantizer = buffers["quantizer"].copy()
+                self._scale_inv = buffers["fp8_scale_inv"]
+                self._transpose = None
+                self._transpose_invalid = True
+                return
             super().__init__(x.shape, x.dtype)
             self._quantizer = q.copy()
             self._data = Tensor(self.shape, "u8") if q.rowwise_usage or env["nonTN"] else None
@@ -172,6 +196,8 @@ def make_env():
         "module/linear.py",
         [
             "_out_leading_from_inp",
+            "_dgrad_uses_ub_buffer",
+            "_cache_for_recompute",
             "_inp_leading_from_out",
             "_linear_setup_ctx",
             "_linear_backward_impl",

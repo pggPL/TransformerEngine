@@ -23,7 +23,7 @@ private theorem w_value (a : Batch m n k) :
     simp [weightGrad, refStep, logicalUpdates, idealWeight, spec, exactOps, observe,
       drain, initial, assignGrad, dw, f, r]
 
-private theorem pairing_correct (a : Batch m n k) (u : Mat m k) (v : Mat n k) (z : Vec n)
+theorem pairing_correct (a : Batch m n k) (u : Mat m k) (v : Mat n k) (z : Vec n)
     (hx : a.cfg.dx = false → u = 0) (hw : a.cfg.w.dw = false → v = 0)
     (hb : a.cfg.trainB = false → z = 0) :
     pairing a (refStep a (observe initial)).1 (refStep a (observe initial)).2.grads u v z =
