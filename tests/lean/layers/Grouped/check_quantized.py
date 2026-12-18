@@ -30,13 +30,18 @@ class Storage(Buffer):
             assert self._rowwise_data
         if columnwise_usage:
             assert self._columnwise_data
+        if rowwise_usage is False:
+            self._rowwise_data = None
+        if columnwise_usage is False:
+            self._columnwise_data = None
 
     def dequantize(self, dtype):
         assert dtype == B and self._rowwise_data
         return Buffer(self.shape, f"(q.dequant{self._quantizer.role} {self.term})")
 
     def quantize_(self, tensor, noop_flag):
-        assert noop_flag is None
+        if noop_flag:
+            return
         self.term = f"(q.w {tensor.term})"
 
 
@@ -58,9 +63,6 @@ class Quantizer:
         cls = FloatStorage if isinstance(self, (Current, Delayed)) else Storage
         return cls(x, self)
 
-    def is_requantization_safe(self):
-        return True
-
 
 class Current(Quantizer):
     pass
@@ -79,11 +81,14 @@ class Block(Quantizer):
 
 
 class NV(Quantizer):
-    pass
+    stochastic_rounding = False
 
 
 def grouped(x, q, n, sizes, *, tensor_offsets=None, output=None, noop_flag=None):
-    assert noop_flag is None and n == N
+    assert n == N
+    if noop_flag:
+        assert output is not None
+        return output
     if isinstance(x, Stack):
         assert q.role == "w" and sizes is None
         pieces = x.slices
@@ -101,6 +106,16 @@ def grouped(x, q, n, sizes, *, tensor_offsets=None, output=None, noop_flag=None)
 
 def configure():
     env = extract.setup()
+    for cls, file, name in [
+        (Current, "float8", "Float8CurrentScaling"),
+        (Block, "float8_blockwise", "Float8Block"),
+        (MX, "mxfp8", "MXFP8"),
+        (NV, "nvfp4", "NVFP4"),
+    ]:
+        method = "is_requantization_safe"
+        cls.is_requantization_safe = load(
+            env, f"tensor/{file}_tensor.py", [method], f"{name}Quantizer"
+        )[method]
     env["torch"].float32 = F
     env["torch"].bfloat16 = B
     env.update(
@@ -186,7 +201,7 @@ def configure_cache(layer, c, recipe):
             layer._fp8_workspaces[f"weight{i}"] = w
 
 
-def run(env, c, recipe, single, replay=False):
+def run(env, c, recipe, single, replay=False, observe=None, before=None):
     override = "high_precision" if c.high else "dequantized" if c.dequant else None
     env["FP8GlobalStateManager"].get_fp8_recipe = lambda: NS(
         backward_override=override, delayed=lambda: recipe is Delayed
@@ -225,6 +240,8 @@ def run(env, c, recipe, single, replay=False):
     ctx.save_for_backward = lambda *xs: setattr(ctx, "saved", xs)
     fn = env["_GroupedLinear"]
     fn.apply = lambda *args: fn.forward(ctx, *args)
+    if before is not None:
+        before(layer, x, sizes)
     y = layer.forward(x, sizes, c.first if c.cache else None)
     column = layer.quantizers["scaling_fwd"][1].columnwise_usage
     cache = layer._fp8_workspaces
@@ -241,6 +258,8 @@ def run(env, c, recipe, single, replay=False):
     grads = extract.unpack(params[: len(weights)], single)
     db = extract.unpack(params[len(weights) :], single) if c.bias else []
     layer.backward_dw()
+    if observe is not None:
+        observe(state, x, y, dx, params, weights, cache, ctx.saved)
     if c.fuse:
         grads = extract.unpack([w.main_grad for w in weights], single)
     elif c.delay:
