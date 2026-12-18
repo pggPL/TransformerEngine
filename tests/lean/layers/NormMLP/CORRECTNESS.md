@@ -3,6 +3,34 @@
 
 # LayerNormMLP gradient delivery and fake metadata
 
+## Public constructor and dispatch
+
+`check_admission.py` executes the checkout's `__init__` and `forward`
+methods. The tests use abstract parameter allocation and initialization,
+an identity preparation hook, configurable availability of communicators,
+and stubs for the two operators after dispatch. The following products
+are independent. Their Cartesian product is outside this check.
+
+| Theorem | Cases | Property |
+|---|---:|---|
+| `Public.valid_iff_python` | 4,096 | Normalization validity, partition divisibility, requested bulk weight overlap with delay, and communicator readiness |
+| `Public.backend` | 256 | Effective UB flags, cuBLASMp fallback from bulk dgrad and communicator name checks |
+| `Public.public_layout` | 6,144 | All 12 activations, both norms, centered gamma, local widths, bias placement and optional returns |
+| `Public.dispatch` | 1,024 | Custom-op selection versus eager fallback with FP8, grad mode, checkpoint, quantized input/output, manual FSDP, CPU offloading, delay, accumulation, skip flag and quantizer registration |
+| `Public.workspaces` | 64 | Independent old weight visibility on eager and compiled routes with first-microbatch and FSDP2 flags |
+| `Public.recipeAdmitted` | 36 | Recipe defaults, two backward overrides and compilation |
+
+The public profile uses hidden size 64, FFN size 128 (129 in the partition
+test), one or two ranks and 16 input tokens. It tests a bad normalization
+name explicitly. `ValidConfig` applies to the constructor guards in
+`Build`. Other blocks use valid normalization and partition sizes.
+Recipe admission checks the checkout's recipe classes under standard
+dataclasses and successful hardware checks. DelayedScaling is rejected
+under compilation. Both LayerNormMLP implementations reject backward
+overrides that reach them. A custom recipe stands for a supplied factory.
+These checks do not execute Dynamo, the custom factory, UB initialization
+or communication kernels.
+
 ## Fake and real operator boundaries
 
 `correctness.py` executes the checkout's eager forward and backward
@@ -30,6 +58,43 @@ Metadata equality alone permits the [missing FC2 bias gradient](README.md)
 in both implementations. For a separate FP8 current-scaling counterexample
 with FP32 weights and BF16 autocast, see the
 [shared fake weight analysis](../NormLinear/CORRECTNESS.md).
+
+## Quantized operators and caches
+
+`check_quantized.py` runs the public module twice with independently
+initialized inputs. The custom-op stub routes one call through the
+implementation and the other through TensorSpec functions. Each trace
+checks 39 slots by adding the 14 restored tensors to the raw 25.
+The profile has 128 tokens, 256 hidden features and 384 FFN features
+after activation, on one rank. It uses BF16 arithmetic and no overlap.
+
+* `Quantized.metadata` covers 896 cases with current scaling, four
+  Float8BlockScaling layouts, MXFP8 and NVFP4. It varies grad mode,
+  LayerNorm/RMSNorm, ReLU/SwiGLU, returned norm, applied bias and each
+  weight's trainability. These profiles have BF16 inputs and parameters,
+  no cache and non-TN support. `products` checks the 448 training traces
+  against the effective matrix products, including which operands are
+  quantized before each GEMM and which are reduced for bias gradients.
+* `operands` covers 512 CurrentScaling profiles with LayerNorm, ReLU,
+  returned norm, bias, both weights trainable, independent FP32 input
+  and parameter flags, grad mode, non-TN support, FSDP2, microbatch
+  markers and independent old cache entries. It checks which weights
+  reach forward and input-gradient GEMMs and the two final cache entries.
+  `refresh_reuse` composes a refresh with a later hit for fixed weights.
+* `cache_iff` characterizes all 88 mismatches in those 512 cases.
+  FP32 parameters expose a fresh quantized weight with logical FP32
+  on the implementation path and BF16 on the fake path. This happens
+  outside FSDP2 on a cache miss, a first microbatch, or a training
+  call without caching. `physical_layout` preserves agreement after
+  erasing only the logical quantized dtype. See the [GPU reproducer](../NormLinear/CORRECTNESS.md).
+
+The proof assumes native allocation contracts from `abstract.py` and
+`blocks.py`, value-preserving high-precision casts, deterministic
+quantizers interpreted as effective real matrices, valid old entries,
+and identity autograd storage. FSDP2 varies the module flag and local
+workspace policy only. The proof does not differentiate quantization,
+model stochastic rounding, execute distributed sharding or check
+numerical errors on hardware.
 
 ## Tensor and sequence parallelism
 
