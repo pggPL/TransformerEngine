@@ -181,7 +181,10 @@ destinations. `main_gradient` identifies this buffer with the derivative
 of the summed expert loss under the local expert contracts. It assumes
 each native GEMM supplies the corresponding expert gradient, with exact
 conversions and additions, no delayed work, and a distinct live EP handle
-for every outstanding call. Each microbatch can have its own route.
+for every outstanding call. Each microbatch can have its own route. `rounding`
+bounds each coordinate of the accumulated error by the sum of local
+bounds for the first write and the later fused additions. These local
+bounds are hypotheses about the backend.
 
 ## Joint guarantee and comparison with Linear
 
@@ -206,7 +209,64 @@ the abstractions. They do not prove availability of a native backend.
 As for Linear, the native numerical operations remain contracts. The
 assumptions specific to these operations include a live non-overwritten
 route handle, the same receive count for interface comparison and the
-native semantics of rank exchange. No guarantee about accumulated
-rounding error or cross-stream execution follows. The overlapped
+native semantics of rank exchange. A numerical tolerance requires local
+rounding bounds. Cross-stream execution remains outside the proof. The overlapped
 implementation has its own eligibility, state and accumulation results
 above and is outside this basic-operation joint theorem.
+
+## EP group setup and runtime checks
+
+[check_bootstrap.py](check_bootstrap.py) lowers group admission and
+overlap runtime checks, runs EP setup and teardown with a native stub,
+and exercises deterministic policy selection and enforcement.
+[MoEBootstrap.lean](MoEBootstrap.lean) checks process-group size,
+top-k, capacity, overflow policy, conflicting SM configuration, the
+zero-copy support gate and repeated initialization. Assume nonnegative
+integer SM budgets, a valid SM settings object, NCCL version support
+and success of the group operations.
+
+`window` joins the static routing decision to runtime checks for autocast,
+delayed weight gradients, external buffers, contiguity, index dtype,
+eager capture and changed determinism settings. `examples` and
+`execution` connect the eligible BF16 and MXFP8 settings to the
+forward and backward schedules, saved operands and routing gradient
+slots in the overlap profile. The example uses four ranks and
+twelve experts. Group setup traces both eager and fixed-capacity
+execution with the same rank geometry. No GPU or NCCL call is made.
+
+## Graph mode validation at the public interface
+
+[check_layout.py](check_layout.py) runs the inherited `BasicOperation.forward`,
+`OperationFuser` construction and selection, the fuser's autograd routines,
+the basic operations and the registered EP real and fake Python bodies
+on abstract tensors. Each op runs alone with unbound public channels.
+Assume no eligible fusion, no FP8 recipe, no-op module hooks, tracing,
+and a matching initialized EP group with static receive capacity.
+Torch dispatch and `apply` use direct calls. Native functions are stubs.
+The C++ checks come from a separate narrow extraction of the binding,
+call sites and `NVTE_CHECK` expressions in
+[ep.cpp](../../../../transformer_engine/pytorch/csrc/extensions/ep.cpp).
+
+[MoELayout.lean](MoELayout.lean) compares just these dtype and contiguity
+requirements for one BF16 token, hidden width 512, top-k 2, three local
+experts and 384 receive rows. On the 96 forward traces (two registrations,
+three index types and sixteen layout choices), `agree` and `gap` show that
+the fake skips a failing real check exactly for FP32 indices or a
+noncontiguous token, index or weight tensor. Combine normalizes its
+input. Sixteen separate training traces test all combinations of
+contiguous and strided incoming gradients through both fuser backward
+calls. They check the native layouts and public gradient slots.
+
+`witness` changes only the index layout. For example, take the
+view `torch.tensor([[0,0,1,1]], dtype=torch.int32, device="cuda")[:, ::2]`
+with shape `[1,2]`, last stride 2 and otherwise contiguous inputs.
+Both C++ dispatch paths check index
+contiguity before the first EP kernel. The
+[public call description](../../../../docs/features/mixture_of_experts/mixture_of_experts.rst)
+gives the argument order and does not specify a stride guarantee.
+`ep_prepare` documents integer indices. The view meets this type
+condition but violates the native layout requirement. The counterexample
+concerns validation at the operator boundary. It establishes neither a
+difference in outputs on the supported domain nor a guarantee that a
+particular compiler preserves the view. No GPU execution, collective or
+Dynamo compilation is tested here.
