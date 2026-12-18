@@ -129,3 +129,59 @@ matrix. The fake side runs the quantizers' Python tensor specifications.
 Storage flattening and quantizer metadata construction are fixtures.
 This check excludes numerical values, native support for each profile
 and a downstream consumer's own conversions.
+
+## Combined training result
+
+[check_training.py](check_training.py) translates both rank and suffix
+guards from `pack_forward_args`. `NormTraining.shape_iff` proves that
+this test accepts exactly suffix matches for arbitrary shapes with
+nonempty weight rank. The extractor also runs 12,288 combinations of
+registration schedules, gradient masks, layer and entry point, gamma
+mode, autocast, normalized rank and quantized input and cotangent.
+For each it compares the mask-sensitive observations with the
+registration trace at the effective activity level.
+
+`NormTraining.training_iff` combines the constructor and invocation
+guards, two leading dimensions, nonempty gradient demand, tensor
+element count, metadata, saved count, values and delivered derivative.
+It specializes the above projection assumptions to contiguous logical
+inputs, default FP32 parameters, optional BF16 autocast and positive
+dimensions with one or two normalized axes. The legacy scalar
+`hidden_size` projection assumes one normalized axis. Input matrices
+contain effective real operands. The eight paths use the same
+numerical compute contracts.
+
+ONNX export is outside this result. In a separate CPU check of
+`te.export.onnx_export(True)`, both public classes matched PyTorch for
+shape `(1,2)` with normalized shape `(2,)`. With input `[0,2]` reshaped
+to `(1,2,1)`, normalized shape `(2,1)` and epsilon one, LayerNorm raised
+a weight-shape error. RMSNorm produced 0.894427 at the second element
+versus 1.154701 from `torch.nn.functional.rms_norm`. Both export paths
+select just the last axis. This checks Python export mode only.
+
+## Multi-axis block output discrepancy
+
+[check_reshape.py](check_reshape.py) uses the same block contract but
+also executes the storage's own `view`. For an input shaped
+`(m,p,n)` normalized over `(p,n)`, the native call sees a matrix
+of shape `(m,p*n)`. `NormReshape.storage_iff` characterizes the
+extracted inner-axis restrictions on restoring the original shape.
+For positive `n`, the blocked storage requires `p=1`. Two-dimensional
+float8 block storage additionally requires `m=1`. The unquantized
+MXFP4 fallback bypasses those restrictions.
+
+`agreement_iff` compares the actual Python dispatches over 336
+profiles with rowwise-only usage, `m=n=128` and `p` one or two.
+The real and eager calls agree. The fake returns a packed result
+even where the real path raises at `view`. For example with an
+internal MXFP8 quantizer and `p=2`, the storage cannot view width
+256 as 128. This is a counterexample at the Python boundary assuming
+the kernel returns the contracted matrix storage. These tests run
+without an actual GPU kernel, hardware checks, downstream GEMM or
+graph lowering. The storage constructors use buffer fixtures.
+
+A CPU control with matching installed Python sources called both
+classes' actual `forward_compute_fake` and independently constructed
+an `MXFP8TensorStorage` with byte buffers of the indicated shapes.
+The fake accepted both `p` values. Storage `view` succeeded for one and
+raised the inner-dimension error for two.
