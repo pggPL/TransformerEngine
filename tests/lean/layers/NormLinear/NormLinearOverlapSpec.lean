@@ -47,6 +47,11 @@ structure Quant (p m n k : Nat) where
   dx : Rank p m k
   dw : Option (Rank p n k)
 
+@[ext] structure Projection (p m n k : Nat) where
+  y : Rank p (m*p) n
+  dx : Rank p m k
+  dw : Option (Rank p n k)
+
 variable {m n k p : Nat}
 
 def products (t : Tex n k) : Products p m n k :=
