@@ -1,7 +1,7 @@
 <!-- Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
 <!-- See LICENSE for license information. -->
 
-# Linear gradient and compilation checks in Lean
+# PyTorch layer contracts in Lean
 
 Run this CPU check from the repository root with Python 3.10 or later, elan
 and Git. The first run downloads the pinned Lean and Mathlib dependencies.
@@ -15,7 +15,12 @@ With a prebuilt Mathlib for Lean 4.34.1, export its `LEAN_PATH` before
 running the script to reuse it. The script runs selected Python source from
 the checkout. Run it in an isolated environment without credentials.
 
-## What the tests check
+See the [layer index and review guide](layers/README.md) for per-layer
+contracts and coverage. To check a single layer, run
+`bash qa/L0_lean/test.sh --layers MHA`. The default command above also
+runs the complete Linear checks below.
+
+## Linear gradient and compilation checks
 
 - [Policy.lean](Policy.lean) checks that a requested gradient is delivered
   exactly once. A trainable bias still needs its gradient when the weight

@@ -18,6 +18,12 @@ export PYTHONDONTWRITEBYTECODE=1
 cp ./*.lean "$work/"
 src=$PWD
 cd "$work"
+if [[ ${1:-} == --layers ]]; then
+    shift
+    lean --version
+    python3 "$src/layer_suites.py" "$@"
+    exit 0
+fi
 python3 "$src/layouts.py"
 python3 "$src/extract.py"
 python3 "$src/admission.py"
@@ -39,3 +45,4 @@ for module in Decisions Metadata ExtractedMeta Compile Policy LinearMath Queue O
         exit 1
     fi
 done
+python3 "$src/layer_suites.py"
