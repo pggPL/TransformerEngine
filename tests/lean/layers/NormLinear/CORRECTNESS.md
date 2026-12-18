@@ -485,6 +485,183 @@ execution or compiler failure is claimed for block scaling. After
 reconciling cache validity, use one policy for both proofs and require
 unconditional parity.
 
+## Split parameters in Linear and LayerNormLinear
+
+`check_split.py` runs both Python constructors, public eager forward,
+`noop_cat`, `_NoopCatFunc`, backward and optional `backward_dw()`.
+The 1,024 assignments vary the layer, ordinary BF16 or current-scaling
+FP8, unsplit weights or two groups of 7 and 9 rows, contiguous shared
+storage or separate allocations, independent training of each part,
+fusion, delay, first or later microbatch and preexisting gradients.
+Each leaf starts with a correctly sized `main_grad`. The inputs require
+gradients. Bias is off, the two feature sizes are 16, and the number
+of rows is symbolic. The probes supply the ordinary PyTorch contracts
+for views, copies, autograd delivery and parameter accumulation.
+
+`NormLinearSplit.correct_iff` checks the gradient sent to each leaf,
+the main buffer, whether a write was queued and whether concatenation
+reuses storage. A slice is represented in the original row coordinates
+with zeros outside its range. `partition` shows that both slices sum to
+the full matrix. The reference uses the ordinary or quantized GEMM
+operands and assumes exact GEMMs and additions.
+
+### Split weights lose the main buffer
+
+`lookup` identifies the failure exactly when a weight is split, fusion
+is enabled and at least one leaf needs gradients. Both public docstrings
+require a preallocated `main_grad` on the weights. Supplying this on
+every parameter still leaves the temporary tensor made by `noop_cat`
+without that Python attribute. Both constructors accept this combination.
+
+```python
+import torch
+import transformer_engine.pytorch as te
+
+m = te.LayerNormLinear(
+    16, 16, bias=False, params_dtype=torch.bfloat16,
+    parameters_split={"left": 7, "right": 9}, fuse_wgrad_accumulation=True,
+)
+m.left_weight.requires_grad_(False)
+for w in (m.left_weight, m.right_weight):
+    w.main_grad = torch.zeros_like(w)
+x = torch.arange(16, device="cuda", dtype=torch.bfloat16).repeat(16, 1).requires_grad_()
+m(x, is_first_microbatch=False).sum().backward()
+```
+
+On an RTX 5880 Ada this failed with `AttributeError: 'Tensor' object has
+no attribute 'main_grad'` in both layers, with immediate and delayed
+writes, for views and for copies. The same failure occurred for two
+equal trainable parts. With fusion off, calling `backward_dw()` when
+delayed, the right gradient at [0, 1] was −22.5 for LayerNormLinear
+and 16 for Linear. Those values also appeared in the unsplit fused
+buffer. With both parts frozen the fused runs completed. These are
+eager observations. After a fix, check writes to both leaf buffers
+or the documented rejection of unsupported combinations.
+
+## Manual FSDP and the returned norm
+
+`check_manual.py` traces the public eager forward and backward,
+including `_fsdp_targets`, both scatter and gather helpers, the
+partition sizes and restoration of saved shapes. It checks BF16
+16×16 activations and weights with gradients for the input, no bias,
+no tensor parallelism and no quantization. The 32 assignments vary
+LayerNorm or RMSNorm, whether to return the norm, effective training
+or freezing of all parameters, the manual group and one or two ranks.
+The model uses rank zero and assumes dense tensors, exact collective
+sizes, autograd delivery of a gradient matching the auxiliary output,
+and ordinary tensor data assignment.
+
+`NormLinearManual.observation` checks the returned shape and backward
+outcome. `shape_iff` and `backward_iff` separate two failures that
+require both the manual group and the returned norm.
+
+- With trainable weights, scatter changes the returned tensor itself.
+  Its shape becomes [256] on one rank or [128] on two ranks. Even if
+  the loss uses only the main result, autograd supplies a vector to
+  the residual addition, which expects a matrix.
+- With frozen weights, the norm stays 16×16. Scatter receives an
+  absent save, but setup keeps the returned tensor for gather.
+  Backward raises `FSDP buffer and shape presence must agree.`
+
+These failures also occurred on an RTX 5880 Ada with a one-rank NCCL
+group. Run each case in a fresh process with a group already initialized.
+
+```python
+import torch
+import transformer_engine.pytorch as te
+from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+from transformer_engine.pytorch.distributed import FullyShardedDataParallel as TEFSDP
+
+m = te.LayerNormLinear(
+    16, 16, bias=False, params_dtype=torch.bfloat16, return_layernorm_output=True
+)
+# Use m.requires_grad_(False) here for the second case.
+inner = FSDP(m, device_id=0, use_orig_params=True)
+model = TEFSDP(
+    torch.nn.Sequential(inner), device_id=0, use_orig_params=True
+)
+x = torch.arange(16, device="cuda", dtype=torch.bfloat16).repeat(16, 1).requires_grad_()
+y, z = model(x)
+print(z.shape)
+y.sum().backward()
+```
+
+The trainable case printed `torch.Size([256])` and the error identified
+sizes 16 and 256 at dimension 1. Freezing only the projection weight
+still gave an effective trainable weight inside this wrapper. Controls
+without wrapping or without the auxiliary output completed backward.
+The proof starts at the injected group and assumes those effective
+trainability flags. It does not model FSDP's distributed parameter
+management or establish a two-GPU runtime result. After a fix, require
+the unsharded auxiliary shape and successful backward in both cases.
+
+## DistributedWeight callback on delayed writes
+
+Linear's [scheduling theorem](../../Policy.lean) for extracted backward
+decisions gives `finalize = now && dist` and `now = dw && !delay`.
+The extractor checks callbacks through `backward_dw()`. Consequently
+a delayed weight gradient misses finalization even after the flush.
+`Joint.Valid.safe` requires `dist = false` in the ordinary update
+proof. A distributed weight can require a separate reduction and can
+consume a gradient in its callback. The ordinary update contract cannot
+account for that by simply accepting a local GEMM result.
+
+The following runtime probe uses the documented
+[`DistributedWeight` protocol](../../../../transformer_engine/pytorch/distributed_weight.py).
+It postprocesses a local gradient by doubling it. This models a callback
+whose result is observable, without an external weight-parallel library.
+
+```python
+import torch
+import transformer_engine.pytorch as te
+from transformer_engine.pytorch.distributed_weight import DistributedWeight
+
+def probe(layer, delay, fuse):
+    m = layer(16, 16, bias=False, params_dtype=torch.bfloat16,
+              delay_wgrad_compute=delay, fuse_wgrad_accumulation=fuse)
+    w = m.weight
+    w.main_grad = torch.zeros_like(w)
+    scratch = torch.zeros_like(w)
+    calls = []
+
+    def finish(g):
+        calls.append("finalize")
+        if fuse:
+            w.main_grad.copy_(2 * g)
+            return None
+        return 2 * g
+
+    w.is_distributed_weight = True
+    w.materialize_group_for_forward = lambda: w.detach()
+    w.materialize_group_for_backward = lambda: w.detach()
+    w.grad_buffer = lambda: scratch
+    w.finalize_group_grads = finish
+    assert isinstance(w, DistributedWeight)
+    x = torch.arange(16, device="cuda", dtype=torch.bfloat16).repeat(16, 1).requires_grad_()
+    m(x).sum().backward()
+    if delay:
+        m.backward_dw()
+    return calls, (w.main_grad if fuse else w.grad)[0, 1].item()
+
+for layer in (te.Linear, te.LayerNormLinear):
+    for delay in (False, True):
+        for fuse in (False, True):
+            print(layer.__name__, delay, fuse, probe(layer, delay, fuse))
+```
+
+On an RTX 5880 Ada both classes called the finalizer exactly once for
+immediate writes and zero times for delayed writes. For this protocol,
+the delayed results should match the immediate ones.
+
+| Layer | Immediate, either fusion setting | Delayed | Delayed and fused |
+|---|---:|---:|---:|
+| `te.Linear` | 32 | 16 | 0 |
+| `te.LayerNormLinear` | −45 | −22.5 | 0 |
+
+Both classes accepted the settings. GroupedLinear separately rejects
+delay with distributed weights. The LayerNormLinear observation here
+is a runtime check outside the local weight theorem.
+
 ## Comparison with Linear
 
 The axes in [LinearConfig](../../LinearConfig.lean) provide a checklist.
@@ -492,10 +669,10 @@ The combined theorem above has a smaller domain than those blocks.
 
 | Scope | Status for LayerNormLinear |
 |---|---|
-| Source-backed | Joint admission, routing, values, derivatives, metadata and gradient accumulation on the local domain. Separate projections check column TP/SP, overlap, FSDP2, overrides, replay, warm caches and block formats. |
+| Source-backed | Joint admission, routing, values, derivatives, metadata and gradient accumulation on the local domain. Separate projections check column TP/SP, overlap, FSDP2, manual FSDP, split updates, overrides, replay, warm caches and block formats. |
 | Inapplicable | The constructor rejects row parallelism. This module has no Linear `save_original_input` option. |
-| Counterexamples | Frozen-weight bias, gathered residual, bulk wgrad overlap, mixed-dtype workspace, mixed-dtype FSDP2 and 2D cache replacement have separate failure criteria above. |
-| Limits | The 18-recipe admission check does not imply execution for each recipe. The block-layout comparison needs concrete storage contracts and covers 14 recipes. Manual sharding, retained communicators, offload, split parameter updates and arbitrary combinations of these axes are outside the joint proof. |
+| Counterexamples | Frozen-weight bias, gathered residual, bulk wgrad overlap, mixed-dtype workspace, mixed-dtype FSDP2, 2D cache replacement, split-weight fusion and manual FSDP have separate failure criteria above. |
+| Limits | The 18-recipe admission check does not imply execution for each recipe. The block-layout comparison needs concrete storage contracts and covers 14 recipes. Retained communicators, offload and arbitrary combinations of these axes are outside the joint proof. |
 
 ## Contracts and limits
 
