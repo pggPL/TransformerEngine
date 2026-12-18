@@ -2318,6 +2318,117 @@ def test_te_modules_compile_eager_fallback(module, case):
             compiled_fg(make_inp())
 
 
+@pytest.mark.parametrize(
+    "precision", ["float32", "float16", "bfloat16", "hybrid", "e4m3", "hybrid_fp16"]
+)
+@pytest.mark.parametrize("bias", [True, False])
+@pytest.mark.parametrize("training", [False, True])
+def test_linear_executor(monkeypatch, precision, bias, training):
+    """Check execution and saved FP8 transposes on non-square projections."""
+    fp8 = precision in ("hybrid", "e4m3", "hybrid_fp16")
+    if fp8 and not fp8_available:
+        pytest.skip(reason_for_no_fp8)
+    dtype = torch.bfloat16 if fp8 else getattr(torch, precision)
+    if precision == "hybrid_fp16":
+        dtype = torch.float16
+    fmt = recipe.Format.E4M3 if precision == "e4m3" else recipe.Format.HYBRID
+    scaling = recipe.Float8CurrentScaling(fp8_format=fmt, use_power_2_scales=False)
+    layer = te.Linear(128, 256, bias=bias, device="cuda", params_dtype=dtype)
+    layer.train(training)
+
+    def forward(x):
+        if not fp8:
+            return layer(x)
+        with te.autocast(recipe=scaling):
+            return layer(x)
+
+    def run(fn, x, grad):
+        y = fn(x)
+        if training:
+            return (y, *torch.autograd.grad(y, (x, *layer.parameters()), grad))
+        return (y,)
+
+    torch._dynamo.reset()
+    counter = CompileCounterWithBackend("inductor")
+    compiled = torch.compile(forward, backend=counter, fullgraph=True)
+    with torch.set_grad_enabled(training):
+        for _ in range(2):
+            x = torch.randn(32, 128, device="cuda", dtype=dtype, requires_grad=training)
+            dy = torch.randn(256, 32, device="cuda", dtype=dtype).t()
+            monkeypatch.setattr(linear_module._linear_executor, "ENABLED", False)
+            expected = run(forward, x, dy)
+            monkeypatch.setattr(linear_module._linear_executor, "ENABLED", True)
+            torch.testing.assert_close(run(forward, x, dy), expected, atol=0, rtol=0)
+            torch.testing.assert_close(run(compiled, x, dy), expected, atol=0, rtol=0)
+    assert counter.frame_count == 1
+    assert any(
+        "transformer_engine_compile.planned_linear" in str(node.target)
+        for mod in counter.graphs[0].modules()
+        if isinstance(mod, torch.fx.GraphModule)
+        for node in mod.graph.nodes
+    )
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+def test_linear_executor_torch_reference(monkeypatch, fp8):
+    """Integer operands keep all three products exactly representable in BF16."""
+    if fp8 and not fp8_available:
+        pytest.skip(reason_for_no_fp8)
+    monkeypatch.setattr(linear_module._linear_executor, "ENABLED", True)
+    layer = _make_module("Linear")
+    dtype = torch.bfloat16
+    with torch.no_grad():
+        layer.weight.copy_(torch.sign(torch.randn_like(layer.weight)))
+        layer.bias.zero_()
+    x = torch.sign(torch.randn(32, 64, device="cuda", dtype=dtype)).requires_grad_()
+    dy = torch.sign(torch.randn(32, 32, device="cuda", dtype=dtype))
+    with te.autocast(enabled=fp8, recipe=recipe.Float8CurrentScaling(use_power_2_scales=False)):
+        output = layer(x)
+    assert "PlannedLinear" in type(output.grad_fn).__name__
+    reference = torch.nn.functional.linear(x, layer.weight, layer.bias)
+    targets = (x, layer.weight, layer.bias)
+    torch.testing.assert_close(output, reference, rtol=0, atol=0)
+    torch.testing.assert_close(
+        torch.autograd.grad(output, targets, dy),
+        torch.autograd.grad(reference, targets, dy),
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.parametrize("case", ["frozen", "rank3", "weight_cache", "pow2"])
+def test_linear_executor_fallback(monkeypatch, case):
+    """Unsupported plans keep the original eager and compiled paths."""
+    fp8 = case in ("weight_cache", "pow2")
+    if fp8 and not fp8_available:
+        pytest.skip(reason_for_no_fp8)
+    layer = _make_module("Linear")
+    layer.weight.requires_grad_(case != "frozen")
+    shape = (2, 16, 64) if case == "rank3" else (32, 64)
+    x = torch.randn(shape, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    scaling = recipe.Float8CurrentScaling(use_power_2_scales=case == "pow2")
+
+    def forward(inp):
+        if not fp8:
+            return layer(inp)
+        with te.autocast(recipe=scaling):
+            return layer(inp, is_first_microbatch=True if case == "weight_cache" else None)
+
+    torch._dynamo.reset()
+    monkeypatch.setattr(linear_module._linear_executor, "ENABLED", False)
+    expected = forward(x)
+    monkeypatch.setattr(linear_module._linear_executor, "ENABLED", True)
+    counter = CompileCounterWithBackend("inductor")
+    actual = torch.compile(forward, backend=counter, fullgraph=True)(x)
+    torch.testing.assert_close(actual, expected)
+    assert all(
+        "transformer_engine_compile.planned_linear" not in str(node.target)
+        for mod in counter.graphs[0].modules()
+        if isinstance(mod, torch.fx.GraphModule)
+        for node in mod.graph.nodes
+    )
+
+
 @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
 def test_te_linear_compile_delayed_scaling_raises():
     """Delayed scaling is rejected under torch.compile with a hard error
