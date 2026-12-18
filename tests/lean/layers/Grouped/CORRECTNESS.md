@@ -155,3 +155,152 @@ profiles require a transpose when requesting columns. Inputs, gradients
 and weights have the BF16 trace geometry above. Expert zero controls the
 request flags. The checks exclude full checkpoint machinery, stochastic
 rounding, custom factories, distributed weights and native packing.
+
+## Several outstanding weight gradients
+
+`minibatch_derivative` pairs the final fused weight buffers with a direction
+and proves the directional derivative of the sum of all expert losses across
+the minibatch. It starts with one overwrite and accumulates the remaining
+products. `GroupedQueue.deferred_derivative` proves the same result for a
+queue of outstanding updates. `schedule` handles arbitrary interleavings
+of submissions and drains, and `flush` counts one hook dispatch per consumed
+job and proves that the final queue is empty.
+
+The extractor executes three backwards on a shared module, then four drains.
+It observes the overwrite/add operation for each expert, checks FIFO order
+and verifies that enqueueing and the final empty drain preserve the buffers.
+The 48 sequences vary storage layout, fusion, bias, first marker and overwrite.
+They assume compatible prior gradients, a successful drain, a stable mapping
+of each parameter to its buffer, uniform trainability and hooks without
+side effects. The list semantics for arbitrary pending jobs assume the same
+FIFO operations. The induction does not require the Python queue to have
+a fixed length.
+
+## Retained quantized metadata
+
+`GroupedRetention.metadata` covers the logical BF16 results, input and
+parameter gradients, saved inputs and weights, original weights, bias slots,
+first-call cache and delayed ordinary writes. It checks quantizer role, family,
+grouping, dimensions and requested row and column directions for retained
+quantized operands. The extractor runs 8,384 forwards and backwards across
+2,048 normalized assignments with the recipe and override restrictions above.
+It uses packed weights and biases together or separate parameters, a cold
+workspace and a first or absent marker. The marker is first whenever caching
+is enabled. `fake_real` composes child contracts for this trace. The contracts
+use the same family per expert and model logical storage. Actual quantizer
+buffer formats, alignment of inner tensors and the native backward dispatch
+remain outside that result.
+
+## Two calls on one module
+
+`GroupedReplay.two_calls` covers 3,200 pairs of forwards on the same module
+with a cold cache, followed by backward for the second output. The first call
+runs without gradients. The second runs with both recompute-phase and graph
+capture controls. The harness relabels the entries cached by the first call
+before tracing the second so a read remains distinguishable from a rebuild.
+It records the indicator that the backward context treats the microbatch as
+first, both forwards, both caches and both gradients. `replay_equivalent`
+proves the second output equals the first and that the second output, gradients
+and final cache agree with a fresh build under stable quantization.
+
+The two-call test uses separate or packed weights, no bias, trainable weights
+and direct backward. It interprets non-null device flags by their boolean
+values under the native no-op contract. The first call receives no graph
+skip flag. The second call exercises the field with and without graph capture.
+This verifies Python decisions under the modeled state. It does not execute
+CUDA graph recording, checkpoint machinery or RNG restoration.
+
+## Combined training statements
+
+`GroupedRun.plain` and `GroupedRun.quantized` use the same local input,
+parameters and cotangents, with dimensions determined by the public TP mode.
+`Training` restricts both to a first marked microbatch with a fresh ordinary
+gradient, uniform expert trainability, BF16, enabled gradients, at least one
+active input, weight or bias, no debug, offload or calibration, and a route
+that can drain. The fallback restriction is conservative for quantized bias.
+The splits must be exactly the per-expert row counts. Ordinary training
+allows returned bias, independent packing flags, both fusion choices and
+both scheduling choices. In that case the result gives the directional
+derivative, the delivery rule, the saved-context policy and the correspondence
+of output and input-gradient lengths to BF16 descriptors.
+
+Quantized training further requires applied or absent bias, matching packing
+of any weights and biases, supported overrides and a cold workspace.
+The per-expert conclusions give products for each requested gradient,
+a refreshed weight cache and agreement between the retained original input
+and the value trace. Quantizers must preserve row counts. Logical fake and
+real results agree given the corresponding child contracts in each theorem.
+Exact real arithmetic for BF16 operations is an idealization.
+
+`check_run.py` executes the real quantizer safety methods for Current, Block,
+MXFP8 and NVFP4, the public constructor and forward, and checks whether
+the backward receives the effective save decision. It varies input and
+weight gradient requests, the original-input option, NVFP4 input stochastic
+rounding, recipe, override and supported grouping. Non-applicable flags are
+ignored. Regular NVFP4 disables reconstruction with stochastic rounding.
+Delayed scaling rejects a request to reconstruct a required input. High
+precision keeps the original and dequantized backward uses saved quantized
+data. This check uses direct backward and no bias. The combined quantized
+theorem instantiates the storage and product traces with the effective
+decision. It treats each quantized operand as a fixed realization for that
+call. It does not characterize an RNG distribution or reuse across draws.
+
+## Per-expert rounding bounds
+
+`GroupedRounding.main_grad_error` applies the elementwise argument of
+`Rounding.lean` to the extracted grouped-queue write. For each expert and
+coordinate, assume error bounds for the computed products and separately
+for the additions on the actual accumulator trajectory. The final physical
+buffer after draining differs from the exact fused minibatch gradient by at
+most the sum of those errors. There is no addition error on the overwrite.
+`buffer_eq` allows arbitrary intervening drains, including empty drains,
+provided the submissions are one overwrite and then additions in order.
+The proof does not assume associativity of rounded addition. Hardware error
+bounds and the validity of splitting a fused operation's error into the
+two stated bounds remain kernel obligations.
+
+## Calibration without FP8 execution
+
+The public calibration mode with FP8 disabled can pass admission and then
+fail after the split GEMM. The module initializes the per-expert input
+quantizers to `None` and populates them only when FP8 is enabled. The split
+forward tries to call `input_quantizers[i].calibrate` when calibration is
+active. `GroupedCalibration.missing_iff` characterizes that missing receiver
+for every expert. `public_failure` relates the first missing receiver to
+the observed split result. The model assumes positive expert count, separate
+parameters, standard quantizer selection, initialized weights, no debug
+or offload, valid inputs and successful operations up to calibration.
+It uses `.plain` for FP8 execution disabled even when the calibration
+metadata uses a delayed scaling recipe. It does not assert that every other
+calibration mode succeeds.
+
+The extractor reads the initialization, selection guard and calibration
+loop. It runs the public forward with FP8 disabled, both preferences,
+both grad modes, calibration on or off, and one or three experts. A smaller
+public GPU reproducer on the same Ada setup is below.
+
+```python
+import torch
+import transformer_engine.pytorch as te
+from transformer_engine.common.recipe import DelayedScaling
+
+for collect in (False, True):
+    m = te.GroupedLinear(1, 1, 1, bias=False, use_grouped_tensor=False,
+                         params_dtype=torch.bfloat16)
+    x = torch.ones((1, 1), device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad(), te.autocast(enabled=False, calibrating=collect, recipe=DelayedScaling()):
+        m.weight0.fill_(1)
+        print(m(x, [1]).item())
+```
+
+The control printed `1.0`. With calibration the same call raised
+`AttributeError: 'NoneType' object has no attribute 'calibrate'`.
+
+## Comparison with Linear
+
+| Area | GroupedLinear scope |
+|---|---|
+| Source checks | Direct constructor and forward guards, native eligibility, parameter roles, active gradients, metadata, saved operands, first marker, weight reuse, graph control flags, delayed FIFO writes and ideal derivatives. The Lean results quantify over symbolic experts and row data under the indexed extraction contracts. |
+| Outside the API | There is no separate compiled GroupedLinear fake body in this path. The eager entry bypasses Dynamo. Dispatch and combine own communication. The module checks local TP sizes and SP flags. It rejects the overlap options checked here. |
+| Counterexamples | Heterogeneous weight trainability, preferred native fallback with a delayed plain bias, and calibration without FP8 execution. The corresponding conditions and observed CUDA examples are above. |
+| Additional obligations | The normalized profile grids do not enumerate all admitted public configurations. A universal transfer requires proving source normalization, uniform expert iteration and lifting the sampled shapes. The current child contracts assume native split and grouped GEMMs, reductions, shape-preserving quantizers, restored saves and arithmetic bounds. They omit custom factories, primary quantized parameters, debug, offload, distributed rematerialization, RNG state and device-side alignment enforcement. |
