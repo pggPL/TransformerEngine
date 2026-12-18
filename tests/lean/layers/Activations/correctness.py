@@ -83,12 +83,13 @@ def run(env, c, fake):
     if c.source == "quantized":
         x = quant(env, "input")(x)
     ctx = Context(c.grad)
+    recipe = getattr(c, "format", "current")
     args = op.pack_forward_args(
         [ctx],
         x,
         basic_op_kwargs=[{}],
-        prev_op_grad_output_quantizer=quant(env, "gradInput", c.qdx, column=True),
-        next_op_input_quantizer=quant(env, "output", c.qout, column=True),
+        prev_op_grad_output_quantizer=quant(env, "gradInput", c.qdx, column=True, recipe=recipe),
+        next_op_input_quantizer=quant(env, "output", c.qout, column=True, recipe=recipe),
     )
     y, extras, aux = compute(env, op, args, fake)
     assert extras == [()] and len(aux) <= 1
@@ -265,7 +266,7 @@ def fused_profile(env):
     )
 
 
-def main():
+def setup():
     env, exports = e.classes()
     install(env)
     env["tex"] = Native()
@@ -280,6 +281,11 @@ def main():
 
     env["Float8CurrentScalingQuantizer"] = Cache
     names = tuple(cls.__name__ for cls in exports if issubclass(cls, env["_ActivationOperation"]))
+    return env, names
+
+
+def main():
+    env, names = setup()
     axes = dict(
         activation=DTYPES,
         source=("native", "fp32", "quantized"),

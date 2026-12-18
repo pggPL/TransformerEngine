@@ -39,10 +39,10 @@ def install(env):
     load(env, "dynamo/fake.py", ["fake_activation", "fake_activation_backward", "fake_bgrad"])
 
 
-def quant(env, role, enabled=True, *, column=False):
+def quant(env, role, enabled=True, *, column=False, recipe="current"):
     if not enabled:
         return None
-    q = blocks.quantizer(env, "current", role)
+    q = blocks.quantizer(env, recipe, role)
     q.set_usage(rowwise=True, columnwise=column)
     return q
 
