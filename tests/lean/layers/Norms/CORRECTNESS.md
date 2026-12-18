@@ -135,7 +135,12 @@ and a downstream consumer's own conversions.
 [check_training.py](check_training.py) translates both rank and suffix
 guards from `pack_forward_args`. `NormTraining.shape_iff` proves that
 this test accepts exactly suffix matches for arbitrary shapes with
-nonempty weight rank. The extractor also runs 12,288 combinations of
+nonempty weight rank. On 6,144 constructor and invocation combinations
+it compares the public call to the two admission projections, including
+the failing stage. These probes use FP32 defaults, two leading axes,
+one or two normalized axes and shape-mismatch witnesses. `Config.legacy`
+restricts the deprecated integer `hidden_size` to a single axis.
+The extractor also runs 12,288 combinations of
 registration schedules, gradient masks, layer and entry point, gamma
 mode, autocast, normalized rank and quantized input and cotangent.
 For each it compares the mask-sensitive observations with the
@@ -146,8 +151,7 @@ guards, two leading dimensions, nonempty gradient demand, tensor
 element count, metadata, saved count, values and delivered derivative.
 It specializes the above projection assumptions to contiguous logical
 inputs, default FP32 parameters, optional BF16 autocast and positive
-dimensions with one or two normalized axes. The legacy scalar
-`hidden_size` projection assumes one normalized axis. Input matrices
+dimensions with one or two normalized axes. Input matrices
 contain effective real operands. The eight paths use the same
 numerical compute contracts.
 
@@ -185,3 +189,16 @@ classes' actual `forward_compute_fake` and independently constructed
 an `MXFP8TensorStorage` with byte buffers of the indicated shapes.
 The fake accepted both `p` values. Storage `view` succeeded for one and
 raised the inner-dimension error for two.
+
+## CPU offload markers
+
+[check_offload.py](check_offload.py) executes the offload selectors
+and marker helpers from both CPU offload implementations. Its 192
+profiles cover LayerNorm, RMSNorm and L2Normalization with dense or
+quantized operands. `NormOffload.dispatch` proves that active offload
+selects fallback for both passes. When legacy offload is active,
+debug mode rejects marking during training. With debugging disabled
+it marks every saved tensor. The current implementation does no work
+in this helper.
+The checks model the debug flag only at this guard and exclude actual
+offload transfers, synchronization and PyTorch saved tensor hooks.

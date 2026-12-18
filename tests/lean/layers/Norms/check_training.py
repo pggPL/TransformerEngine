@@ -9,9 +9,11 @@ from itertools import product
 from pathlib import Path
 
 from abstract import F
+from layers.Norms.check_admission import construction, invoke, public
 from layers.Norms.correctness import setup
+from layers.Norms.fuser import context
 from layers.Norms.fuser_proof import method
-from layers.Norms.fuser_proof_ops import Dim, observe
+from layers.Norms.fuser_proof_ops import Dim, Plain, Packed, observe
 
 
 def lower(node):
@@ -44,7 +46,67 @@ def shape_guard(name, file):
     return lower(guard.test)
 
 
+def combined(env, cls, shape, hidden, sequence, multi, bits):
+    kwargs = {"device": "meta" if bits["metaDevice"] else "cuda"}
+    if shape:
+        kwargs["normalized_shape"] = (5, 7) if multi else (7,)
+    if hidden:
+        kwargs["hidden_size"] = 7
+    if sequence:
+        kwargs["sequence_parallel"] = True
+    context(env, False, bits["compile"])
+    env.update(payloads=[], fake=False)
+    try:
+        op = cls(**kwargs)
+    except (RuntimeError, TypeError):
+        return "constructor"
+    if bits["reset"]:
+        op.reset_parameters()
+        op.params = {k: getattr(op, k) for k in op.params}
+    width = 9 if bits["mismatch"] else 7
+    dims = (2, 3, 5, width) if multi else (2, 3, width)
+    x = (Packed if bits["quantized"] else Plain)(dims, F)
+    try:
+        y = op.forward(x, *([x] if bits["extra"] else []), **({"kw": 1} if bits["keyword"] else {}))
+    except (RuntimeError, ValueError):
+        return "forward"
+    assert y.shape == dims and y.dtype == F
+    for p in op.parameters():
+        assert p.shape == dims[2:] and getattr(p, "sequence_parallel", None) == (
+            True if sequence else None
+        )
+    return "accepted"
+
+
+def admission(name, file):
+    env = public(name, file)
+    fields = "metaDevice reset extra keyword compile quantized mismatch".split()
+    calls = [
+        dict(zip(fields, values, strict=True), strided=False)
+        for values in product((False, True), repeat=len(fields))
+    ]
+    for wrapper in (False, True):
+        cls = env["wrapper" if wrapper else "basic"]
+        allowed = [invoke(env, cls, bits) == "true" for bits in calls]
+        for shape, hidden, sequence, multi in product((False, True), repeat=4):
+            if hidden and multi:
+                continue
+            args = dict(
+                wrapper=wrapper,
+                shape=shape,
+                hidden=hidden,
+                dtype=False,
+                paramsDtype=False,
+                sequence=sequence,
+            )
+            valid = construction(env, args) == "true"
+            for bits, ok in zip(calls, allowed, strict=True):
+                result = combined(env, cls, shape, hidden, sequence, multi, bits)
+                assert result == ("constructor" if not valid else "accepted" if ok else "forward")
+
+
 def check(name, file):
+    admission(name, file)
     env = setup(name, file)
     layer = name == "LayerNorm"
     rows = {}

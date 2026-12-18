@@ -36,11 +36,15 @@ structure Config where
   amp : Bool
   zero : Bool
   request : Requests
+  legacy : hidden = true → multi = false
 
 def ctor (c : Config) : Constructor :=
   ⟨c.wrapper,c.shape,c.hidden,false,false,c.sequence⟩
 
 def axes (c : Config) (d : Dims) := if c.multi then [d.n,d.g] else [d.n]
+
+theorem hidden_axis (c : Config) (d : Dims) (h : c.hidden = true) :
+    axes c d = [d.n] := by simp [axes, c.legacy h]
 
 def call (c : Config) (d : Dims) (x : List Nat) : Invocation :=
   ⟨c.metaDevice,c.reset,c.extra,c.keyword,c.compile,c.quantized,false,mismatch x (axes c d)⟩
@@ -113,6 +117,7 @@ theorem training_iff (c : Config) (d : Dims) (shape : List Nat)
 
 end
 #print axioms shape_iff
+#print axioms hidden_axis
 #print axioms admission_iff
 #print axioms training_iff
 
