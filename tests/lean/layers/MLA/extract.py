@@ -222,16 +222,17 @@ def run(b, fp8, centered, fuse, delay, sequence, tp=None, kind="RMSNorm"):
     return f"⟨{q.term}, {dx.term}, {dg.term}, {dw.term}⟩"
 
 
-terms = {run(b, *flags) for b in (1, 3) for flags in itertools.product((False, True), repeat=5)}
-(term,) = terms
-for tp, kind, msg in [(2, "RMSNorm", "TP>1"), (1, "LayerNorm", "RMSNorm only")]:
-    try:
-        run(1, False, False, False, False, False, tp, kind)
-    except RuntimeError as err:
-        assert msg in str(err)
-    else:
-        raise AssertionError("Missing rejection")
-Path("ExtractedMLA.lean").write_text(
-    "import MLASpec\nnamespace MLA\ndef extracted {T : Type} (o : Ops T) (a : Input T) (fp8"
-    f" centered fuse delay : Bool) : Output T :=\n  {term}\nend MLA\n"
-)
+if __name__ == "__main__":
+    terms = {run(b, *flags) for b in (1, 3) for flags in itertools.product((False, True), repeat=5)}
+    (term,) = terms
+    for tp, kind, msg in [(2, "RMSNorm", "TP>1"), (1, "LayerNorm", "RMSNorm only")]:
+        try:
+            run(1, False, False, False, False, False, tp, kind)
+        except RuntimeError as err:
+            assert msg in str(err)
+        else:
+            raise AssertionError("Missing rejection")
+    Path("ExtractedMLA.lean").write_text(
+        "import MLASpec\nnamespace MLA\ndef extracted {T : Type} (o : Ops T) (a : Input T) (fp8"
+        f" centered fuse delay : Bool) : Output T :=\n  {term}\nend MLA\n"
+    )

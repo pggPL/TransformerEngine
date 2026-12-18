@@ -68,6 +68,20 @@ theorem delayed_unfused (c : Profile) (device : Nat)
     (fake c device).dw ≠ (real c device).dw := by
   simp [fake, real, later, ordinary]
 
+theorem fake_matches_iff (c : Profile) (device : Nat) :
+    fake c device = real c device ↔ c.delay = false ∨ c.fuse = true := by
+  constructor
+  · intro h
+    cases hd : c.delay
+    · exact Or.inl rfl
+    · right
+      cases hf : c.fuse
+      · exact False.elim (delayed_unfused c device hd hf (congrArg Meta.dw h))
+      · rfl
+  · rintro (now | fused)
+    · exact fake_matches_real c device now
+    · simp [fake, real, fused]
+
 def queryLayout (batch device : Nat) : Slot :=
   let q := [64, batch, 3, 128]
   .quantized q .bf16 device .mxfp8 .output [
@@ -107,4 +121,5 @@ theorem query_and_saves (c : Profile) (device : Nat) :
 #print axioms query_and_saves
 #print axioms fake_matches_real
 #print axioms delayed_unfused
+#print axioms fake_matches_iff
 end MLA
