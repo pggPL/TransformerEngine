@@ -3,6 +3,10 @@
 -- See LICENSE for license information.
 
 import ExtractedSparseCorrectness
+import Mathlib.Analysis.Calculus.Deriv.Add
+import Mathlib.Analysis.Calculus.Deriv.Comp
+import Mathlib.Analysis.Calculus.Deriv.Mul
+import Mathlib.Analysis.Calculus.Deriv.Prod
 import Mathlib.Basic.Real.Basic
 import Mathlib.Data.Fintype.BigOperators
 
@@ -133,6 +137,85 @@ theorem gradient_at {f : Child n} (h : Adjoint f) (xs : List Expr) (g : Expr →
     (xs.map (fun x => dot (g x) (tangent f (single role name v) x))).sum =
       dot (accumulated role name (xs.flatMap fun x => reverse f x (g x))) v := by
   rw [delivered h xs (single role name v) g, score_single]
+
+structure Point (n : ℕ) where
+  fixed : String → Vec n
+  base : Dir n
+  apply : Expr → Triple (Vec n) → Vec n
+
+def value (p : Point n) : Expr → Vec n
+  | .fixed name => p.fixed name
+  | .leaf role name => p.base role name
+  | .withData x _ | .detached x => value p x
+  | .op k a b c => p.apply (.op k a b c) (value p a, value p b, value p c)
+
+def curve (p : Point n) (d : Dir n) : Expr → ℝ → Vec n
+  | .fixed name, _ => p.fixed name
+  | .leaf role name, t => p.base role name + t • d role name
+  | .withData x _, t => curve p d x t
+  | .detached x, _ => value p x
+  | .op k a b c, t =>
+    p.apply (.op k a b c) (curve p d a t, curve p d b t, curve p d c t)
+
+theorem origin (p : Point n) (d : Dir n) (x : Expr) : curve p d x 0 = value p x := by
+  induction x <;> simp_all [curve, value]
+
+def Smooth (p : Point n) (f : Child n) : Expr → Prop
+  | .fixed _ | .leaf .. | .detached _ => True
+  | .withData x _ => Smooth p f x
+  | .op k a b c =>
+    let e := Expr.op k a b c
+    Smooth p f a ∧ Smooth p f b ∧ Smooth p f c ∧
+    ∃ D : Triple (Vec n) →L[ℝ] Vec n,
+      HasFDerivAt (p.apply e) D (value p a, value p b, value p c) ∧
+      ∀ u v w, D (u,v,w) = f.jvp e u v w
+
+theorem chain {p : Point n} {f : Child n} (d : Dir n) {x : Expr} (smooth : Smooth p f x) :
+    HasDerivAt (curve p d x) (tangent f d x) 0 := by
+  induction x with
+  | fixed name => exact hasDerivAt_const _ _
+  | detached x => exact hasDerivAt_const _ _
+  | leaf role name =>
+    have v := ((hasDerivAt_id' (0 : ℝ)).smul_const (d role name)).const_add (p.base role name)
+    rw [one_smul] at v
+    exact v
+  | withData _ _ ih _ => exact ih smooth
+  | op k a b c i j l =>
+    obtain ⟨ha,hb,hc,D,hD,applyD⟩ := smooth
+    have children := (i ha).prodMk ((j hb).prodMk (l hc))
+    rw [← origin p d a, ← origin p d b, ← origin p d c] at hD
+    have step := hD.comp_hasDerivAt 0 children
+    rw [applyD] at step
+    exact step
+
+def objective (p : Point n) (d : Dir n) (g : Expr → Vec n) (xs : List Expr) (t : ℝ) :=
+  (xs.map (fun x => dot (g x) (curve p d x t))).sum
+
+theorem derivative {p : Point n} {f : Child n} (h : Adjoint f)
+    (xs : List Expr) (smooth : ∀ x ∈ xs, Smooth p f x) (d : Dir n) (g : Expr → Vec n) :
+    HasDerivAt (objective p d g xs) (score d (xs.flatMap fun x => reverse f x (g x))) 0 := by
+  rw [← delivered h xs d g]
+  induction xs with
+  | nil => exact hasDerivAt_const _ _
+  | cons x xs ih =>
+    have head : HasDerivAt (fun t => dot (g x) (curve p d x t)) (dot (g x) (tangent f d x)) 0 := by
+      unfold dot
+      refine HasDerivAt.fun_sum fun j _ => ?_
+      exact (hasDerivAt_pi.mp (chain d (smooth x (by simp))) j).const_mul _
+    exact head.add (ih fun y hy => smooth y (List.mem_cons_of_mem _ hy))
+
+theorem parameter_derivative {p : Point n} {f : Child n} (h : Adjoint f)
+    (xs : List Expr) (smooth : ∀ x ∈ xs, Smooth p f x) (g : Expr → Vec n)
+    (role : Bool) (name : String) (v : Vec n) :
+    HasDerivAt (objective p (single role name v) g xs)
+      (dot (accumulated role name (xs.flatMap fun x => reverse f x (g x))) v) 0 := by
+  rw [← score_single]
+  exact derivative h xs smooth _ _
+
+#print axioms origin
+#print axioms chain
+#print axioms derivative
+#print axioms parameter_derivative
 
 def belongs (index : Bool) : Expr → Bool
   | .leaf role _ => index == role

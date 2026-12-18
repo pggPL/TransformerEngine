@@ -15,7 +15,7 @@ abbrev Triple (V : Type) := V × V × V
 
 inductive Op where
   | linear (name : String)
-  | split (widths : List Nat) (part : Nat)
+  | split (offset width : Nat)
   | norm (name : String)
   | view (shape : List Int)
   | transpose | cast | grouped | cat | mask
@@ -41,7 +41,7 @@ def inplaceQ : Expr → Bool
 
 def graph : Ops Expr where
   project name x := .op (.linear name) x (weight "linear" name) nilArg
-  split x widths i := .op (.split widths i) x nilArg nilArg
+  split x widths i := .op (.split (widths.take i).sum (widths[i]?.getD 0)) x nilArg nilArg
   norm name x := .op (.norm name) x (if name == "head" then nilArg else weight "norm" name) nilArg
   view x shape := .op (.view shape) x nilArg nilArg
   transpose x := .op .transpose x nilArg nilArg
