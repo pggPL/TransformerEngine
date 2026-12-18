@@ -109,6 +109,12 @@ def run(env, c, fake):
 
     op.get_quantizer = get_quantizer
     x = Tensor((Leading(X[0]), *X[1:]), "fp32" if c.amp else c.activation)
+    if getattr(c, "packedW", False):
+        requires_grad = op.weight.requires_grad
+        op.weight = quant(env, "weight", column=True)(op.weight)
+        op.weight.requires_grad = requires_grad
+    if getattr(c, "packedX", False):
+        x = quant(env, "input", column=True)(x)
     linear = Context(c.grad in ("input", "weight", "both"))
     bias_ctx = Context(c.grad != "disabled")
     ctxs = [linear]

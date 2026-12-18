@@ -3,6 +3,7 @@
 -- See LICENSE for license information.
 
 import ExtractedLinearOpsAdmission
+import LinearOpsCorrectness
 
 namespace LinearOpsPublic
 
@@ -78,6 +79,78 @@ theorem overwrite_iff (f : Flags) :
   rw [h, g]
   grind
 
+open TELinear Joint
+
+def flags (f : Flags) : LinearOps.Flags :=
+  ⟨f.basic, f.bias, true, f.dx && f.grad, f.dw && f.grad, f.db && f.grad,
+    f.main, f.overwrite, f.fp8, false, false⟩
+
+structure Guards where
+  extra : Bool
+  onMeta : Bool
+  kw : Bool
+  buffer : Bool
+
+def localCall (f : Flags) (g : Guards) : Config :=
+  ⟨⟨.single, .bf16, true, true, true, f.basic, f.bias, false⟩,
+   ⟨g.extra, g.onMeta, g.kw, f.jit, false, f.main, g.buffer, f.grad, f.dw,
+     f.basic, f.bias, f.dx, f.db⟩⟩
+
+def compute (f : Flags) : LinearOpsMeta.Config where
+  activation := .bf16
+  mode := .local
+  route := if f.basic then .basic else if f.bias then .fusion else .linear
+  recipe := if f.fp8 then .current else .plain
+  grad := if f.grad && f.dw then (if f.dx then .both else .weight)
+    else if f.grad && f.dx then .input else if needsBackward f then .bias else .disabled
+  amp := false
+  nonTN := true
+
+def Delivered (f : Flags) (d : LinearMeta.Dims) : Prop :=
+  let slots := LinearOpsMeta.fake (compute f) d
+  LinearOpsMeta.present slots.dx = hasDX f ∧
+  LinearOpsMeta.present slots.dw = hasDW f ∧
+  LinearOpsMeta.present slots.db = hasDB f
+
+theorem delivered (f : Flags) (d : LinearMeta.Dims) (h : compiled f) :
+    Delivered f d := by
+  obtain ⟨_, dx, dw, db, _, _, jit, _⟩ := public_gradients f
+  obtain ⟨x, w, b⟩ := LinearOpsMeta.deliveries (compute f) d
+  unfold Delivered
+  simp only [x, w, b, dx, dw, db]
+  rw [jit] at h
+  simp [compute, LinearOpsMeta.linearBackward, LinearOpsMeta.weightBackward,
+    LinearOpsMeta.biasBackward, needsBackward] at *
+  grind
+
+variable {m n k : ℕ} {t : Tex n k}
+
+structure Training (t : Tex n k) (f : Flags) (g : Guards) (a : LinearOps.Inputs m n k)
+    (q : LinearOps.Quantizers m n k) (old : Mat n k) (device : ℕ) : Prop where
+  admitted : PythonAccepts (localCall f g)
+  result : LinearOps.extracted t (flags f) a q old = LinearOps.reference (flags f) a q old
+  retained : preserved f = true
+  protocol : aliasesMain f = false ∧ marked f = (f.grad && f.dw && f.main)
+  metadata : let d : LinearMeta.Dims := ⟨m, [], k, n, 0, 1, device⟩
+             LinearOpsMeta.real (compute f) d = LinearOpsMeta.fake (compute f) d ∧
+               (compiled f → Delivered f d)
+
+theorem training_iff (ht : TexContracts t) (f : Flags) (g : Guards) (a : LinearOps.Inputs m n k)
+    (q : LinearOps.Quantizers m n k) (old : Mat n k) (device : ℕ) :
+    Training t f g a q old device ↔
+      ValidConfig (localCall f g) ∧ (f.grad && f.dw && f.main && f.overwrite) = false := by
+  constructor
+  · intro step
+    exact ⟨(valid_iff_python _).mpr ⟨⟨rfl, rfl⟩, step.admitted⟩, (overwrite_iff f).mp step.protocol⟩
+  · rintro ⟨valid, protocol⟩
+    refine ⟨((valid_iff_python _).mp valid).2, ?_, (public_gradients f).2.2.2.2.2.2.2,
+      (overwrite_iff f).mpr protocol, LinearOpsMeta.metadata _ _, delivered f _⟩
+    apply (LinearOps.protocol_iff ht _ _ _ _).mpr
+    simpa [LinearOps.overwriteWrite, flags, Bool.and_comm, Bool.and_left_comm, Bool.and_assoc]
+      using protocol
+
+#print axioms delivered
+#print axioms training_iff
 #print axioms constructor_plan
 #print axioms call_rules
 #print axioms valid_iff_python

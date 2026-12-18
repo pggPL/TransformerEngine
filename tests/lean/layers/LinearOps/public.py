@@ -14,6 +14,7 @@ from layers.LinearOps.extract import Value, empty, setup
 def linear_environment():
     env = environment()
     core = setup()
+    env["core"] = core
     for name in (
         "tex",
         "general_gemm",

@@ -9,6 +9,7 @@ from types import SimpleNamespace as NS
 
 from abstract import Tensor
 from layers.Activations.ops_public import BITS, run, table
+from layers.LinearOps import extract
 from layers.LinearOps.public import Value, configure, construct, linear_environment, prepare
 
 
@@ -96,7 +97,7 @@ def guards(env, c):
     return (True,)
 
 
-def gradients(env, c):
+def gradients(env, values, c):
     configure(env, "normal" if c.fp8 else "plain")
     layer = construct(env, c.basic, c.bias, 16, 24, main=c.main)
     x = prepare(layer, c.dx, c.dw, c.db, size=8)
@@ -114,6 +115,33 @@ def gradients(env, c):
         dw, *tail = rest[4:]
         if tail:
             (db,) = tail
+    expected = extract.run(
+        values,
+        dict(
+            basic=c.basic,
+            bias=c.bias,
+            fusion=True,
+            dx=c.dx and c.grad,
+            dw=c.dw and c.grad,
+            trainB=c.db and c.grad,
+            main=c.main,
+            overwrite=c.overwrite,
+            fp8=c.fp8,
+            override=False,
+            dequant=False,
+        ),
+    )
+    actual = (
+        f.y.term,
+        extract.option(dx if c.dx else None),
+        extract.option(dw),
+        extract.option(db if c.db else None),
+        detached.term,
+        str(w.grad_added_to_main_grad).lower(),
+        str(dw is detached).lower(),
+        str(f.active).lower(),
+    )
+    assert actual == expected, (c, actual, expected)
     return (
         f.active,
         dx is not None,
@@ -151,7 +179,8 @@ def main():
     admits = table("Call", axes, [("allowed", "Bool")], lambda c: guards(env, c))
     axes = dict.fromkeys("grad basic bias dx dw db main overwrite fp8 jit".split(), BITS)
     names = "active hasDX hasDW hasDB aliasesMain marked compiled preserved".split()
-    grads = table("Flags", axes, [(k, "Bool") for k in names], lambda c: gradients(env, c))
+    values = extract.environment()
+    grads = table("Flags", axes, [(k, "Bool") for k in names], lambda c: gradients(env, values, c))
     Path("ExtractedLinearOpsAdmission.lean").write_text(
         """namespace LinearOpsPublic
 inductive Mode where
