@@ -42,6 +42,28 @@ def initialize():
     return env
 
 
+def expected_rejection(cls, bad, error):
+    tb = error.__traceback__
+    while tb.tb_next is not None:
+        tb = tb.tb_next
+    origin = tb.tb_frame.f_code
+    if bad.groups:
+        return (
+            origin is cls.__init__.__code__
+            and isinstance(error, AssertionError)
+            and "divisible by the number of GQA groups" in str(error)
+        )
+    if origin is not cls.forward.__code__:
+        return False
+    if bad.dim:
+        return isinstance(error, AssertionError) and str(error).startswith("Values have head_dim")
+    return (
+        bool(bad.miss)
+        and isinstance(error, ValueError)
+        and str(error).startswith("No dot product attention backend is available")
+    )
+
+
 def joint(env, flags, mode, invalid=None):
     c = NS(**flags)
     probe = env["probe"]
@@ -84,8 +106,8 @@ def joint(env, flags, mode, invalid=None):
     params = {**flags, "ragged": True}
     try:
         row = run(env, "bshd", "plain", params, mode, dims=DIMS, build=build)
-    except (ValueError, AssertionError):
-        if invalid is None:
+    except (ValueError, AssertionError) as error:
+        if invalid is None or not expected_rejection(env["DotProductAttention"], bad, error):
             raise
         return (False,)
     assert visits == ["built", "native"]
