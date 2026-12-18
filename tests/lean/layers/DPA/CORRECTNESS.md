@@ -14,6 +14,121 @@ return, including backend rejection. For a checkpoint this requires the
 same metadata transformation on equal child observations. Instantiate
 observations with the whole forward, saved and backward metadata.
 
+## Public admission and caching
+
+[check_admission.py](check_admission.py) executes the constructor and
+forward method, including the checkout's window checks, with a stub base,
+parameter allocation and child modules. [DPAAdmission.lean](DPAAdmission.lean)
+proves properties on separate finite projections.
+
+* `constructor` checks effective TP size (1 or 2, or a provided group of
+  size 4), local GQA count, common or split head widths, learnable and
+  fixed offsets, and tracker and fork selection with SP and dropout.
+  The Python check also checks the scale and child attributes.
+* `valid_iff_python` covers the product of 15 invalid-input switches
+  around THD cross attention with 8 heads, 4 GQA groups, TP 2, width
+  64 and explicit lengths. The switches perturb divisibility, attention
+  type, mask, window, device, dtype, K/V extent, Q/K width, V width,
+  KV groups, THD padding, offset dtype, softcap, V presence and backend
+  availability. A legal call must reach the selected child.
+* `cache_hit` runs two calls through the real `AttentionParams.__eq__`.
+  The first selects fused and the second would choose Flash on a miss.
+  The projection varies invalidation, recipe, unrelated FP8 dictionary
+  state, training, Q and V gradient requests, grad mode and checkpointing.
+* `graph_break` characterizes the public eager fallback, including FP8
+  recipe flags, CP, replay, THD, layout detection and RNG tracking.
+  `fused_break` separately covers the child fallback for unavailable
+  registration, CPU offloading, FP8, CP, FA2 backward and score callbacks.
+* `context_parallel` traces a call from constructor to Flash dispatch for
+  P2P, all-gather, all-to-all, hierarchical 2 × 3 CP and no CP, varying
+  THD or BSHD, diagonal, cap, layer number and scale. The proof checks
+  world and subgroup sizes, lengths, and effective settings. The trace
+  also checks rank and stream forwarding. CP collectives are a child
+  responsibility.
+
+These are projection-specific proofs. The constructor uses eight global
+heads, the cache uses plain SBHD and the graph test controls the global
+recipe. Backend capability filters and arbitrary tensor values are outside
+this admission model.
+
+## Backend selection and FP8
+
+[check_backend.py](check_backend.py) executes `get_attention_backend`,
+`get_fused_attn_spec` and the MXFP8 cuDNN support check.
+[DPABackend.lean](DPABackend.lean) covers four separate projections.
+The common configuration uses training, BF16 model precision, two
+sequences, eight heads, four KV groups, width 64, recent FA2/3/4
+available, default environment settings and no CP or inference.
+The native graph probe returns either the requested family or a miss.
+
+* `backend` checks the three availability flags, highest usable Flash
+  version and the final dispatch for THD on SM90 and SM100. It varies
+  token gaps, dropout, maximum logits, learnable offset, softcap, one
+  or two splits and probe success. It includes rejection and the SM100
+  preference for FA2 with dropout.
+* `deterministic` checks fused availability on SM89 and SM90 given a
+  successful probe. It varies determinism, backward, offset, THD versus
+  BSHD and sequence lengths 8191 and 8192 on opposite sides of the
+  SM90 deterministic THD backward cutoff.
+* `recipes` characterizes FP8 backend selection for delayed, current,
+  MXFP8, block scaling and NVFP4 recipe flags on SM90, SM100 and SM120.
+  The projection varies FP8 MHA, offset, maximum logits, THD versus BSHD,
+  cuDNN 9.23.1 versus 9.24.0 and native availability. Recipe predicates
+  are supplied independently of the recipe constructor.
+* `probe` checks QKV, O, dO and dQKV dtypes, scaling mode and the
+  input and scale layouts for the first three recipes with E4M3 forward
+  and E5M2 backward. It varies incoming quantization, THD versus BSHD
+  and current scaling output precision. The other recipes are marked
+  absent by the extractor following their exclusion in `recipes`.
+
+These are filter and descriptor checks. Kernel acceptance, FP8 arithmetic
+and FP8 backward execution remain separate obligations.
+
+## Unfused attention
+
+[check_unfused.py](check_unfused.py) runs the ordinary FP16 path with
+SBHD, BSHD or THD inputs. It checks logical axes of both batched matrix
+products, the output shape and softmax call. The extracted tree records
+THD conversion, grouped-head duplication, bias placement, scaling,
+softcap, sink expansion and removal, mask handling and dropout.
+[DPAUnfused.lean](DPAUnfused.lean) proves that the tree agrees with the
+independent formula. It proves which input and parameter gradients are
+present and derives the pairing identity by reverse traversal.
+
+This assumes ordinary PyTorch autograd composes local adjoints. Layout
+changes preserve logical coordinates. The native operators supply local
+JVPs and VJPs at fixed mask and randomness, including summation for the
+adjoint of duplication and expansion. The trace uses batch 2, four heads,
+two or four KV groups, sequence lengths 3 and 5, distinct test widths,
+layer number 2, scale 1/8, softcap 0 or 4 and dense pre- or post-scale bias
+or no bias. The case with both bias flags set selects pre-scale bias.
+The THD case uses a padding mask and the dense cases use a causal mask.
+Mask construction, ALiBi, inference, FP8 emulation and auxiliary maximum
+logits are outside the unfused trace. There is no separate fake forward
+for this module. The [softmax checks](SOFTMAX.md) cover the registered
+softmax operators.
+
+## Flash attention
+
+[check_flash.py](check_flash.py) executes `FlashAttention.forward`
+with FA2, FA3 and FA4 kernel recorders. It checks dense or variable-length
+entry points, operand and result shapes, alias splitting when compiling,
+offsets, causal flag, scale, dropout and softcap. It runs the actual
+`PackTensors`, `UnpackTensor` and `_MaskTHDPaddingGrad` forward and
+backward functions. [DPAFlash.lean](DPAFlash.lean) proves how dense
+padding and THD gaps transform the result, incoming cotangent and Q/K/V
+gradients. The pairing proof moves these transforms across the kernel's
+local adjoint. THD perturbations are projected onto real token lanes.
+
+These are BF16 self and cross attention profiles with four heads, width
+64 and two sequences. Dense inputs can be SBHD or BSHD. Inter-sequence
+padding is tested with FA3 and FA4. Dropout is enabled only with FA2,
+and softcap only with FA2 or FA3 without dropout. Packing and unpacking
+are assumed adjoint for valid indices, zero-fill masking self-adjoint,
+and layout transformations coordinate-preserving. External Flash kernels,
+their fake metadata and autograd, mask generation, CP and KV caching are
+outside the trace.
+
 ## Fused attention
 
 [correctness.py](correctness.py) runs the checkout's `DotProductAttention.forward`
@@ -49,11 +164,17 @@ matching unbucketed public dimensions are assumptions.
 
 ## Backward
 
-For separate BSHD inputs, `routes` checks the value and routing of dQ, dK,
+For all 15 layouts, `routes` checks the value and routing of dQ, dK,
 dV, bias and offset gradients on direct eager, compiled and reentrant
 checkpoint paths. The trace runs both methods of `_CheckpointFunction`,
 including replay. Positional Q/K/V gradients return through its result
 tuple. Bias and offset use the keyword tensors' accumulated gradients.
+The extractor compares the resulting operand and gradient expressions
+across layouts. `coverage` checks the completed layouts of all three
+routes. For packed gradients, the real backward reconstruction must start
+at the first view and recover the allocator's shape and strides. Packed
+values are observed as their logical Q/K/V components. This assumes
+that split and stack are adjoint and that views use the indicated storage.
 `forward_adjoint` moves the projection onto active slots across the
 pairing and proves the adjoint identity for the public output. Fix the
 native configuration, including disabled operands and dropout mask, before
