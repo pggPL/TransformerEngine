@@ -296,6 +296,76 @@ for collect in (False, True):
 The control printed `1.0`. With calibration the same call raised
 `AttributeError: 'NoneType' object has no attribute 'calibrate'`.
 
+## GEMM operand directions
+
+`check_dispatch.py` executes both public GEMM wrappers in
+`cpp_extensions/gemm.py`. It traces the ordinary native call and all three
+grouped tensor bindings. It also executes the prepare and restore helpers
+from `quantized_tensor.py`, treating each logical saved tensor and each
+index array as a single tensor. The native call contracts validate dimensions,
+layout, bias, output mode and accumulation. The grouped binding receives
+the workspace selected for its layout. Internal storage flattening, workspace
+bytes and kernel implementation remain outside the check.
+
+`GroupedDispatch.plain_refines` relates the 2,048 plain profiles through
+these wrappers to the same reference as the original value theorem.
+`directional_products` checks the quantized products when rowwise and
+columnwise representations can yield different effective matrices. The
+ordinary dgrad uses columnwise weights and rowwise output cotangents.
+Ordinary wgrad uses columnwise inputs and output cotangents. Override
+branches select originals or dequantized forward data. Each split direction
+comes from the wrapper's unwrap call. The grouped binding interprets
+transpose flags under its stated kernel convention.
+
+The 984 quantized calls cover 64 normalized assignments at the first marked
+microbatch with an empty workspace. They vary both input and weight gradient
+requests, applied bias, original-input policy and the two overrides. With
+trainable weights they vary delayed computation and fusion. The tested
+families and layouts are those of the product check above, excluding
+row-scaled NVFP4. `same_orientation` proves that when both orientations
+of the operands agree, these products coincide with the earlier single
+effective matrix model. Use this extra hypothesis when applying
+`GroupedRun.quantized` to an implementation with two representations.
+
+## Inference and checkpoint preparation
+
+`GroupedInference.plain_forward` relates the public plain no-grad route
+to forward values, returned bias and output descriptors under the admission
+and geometry assumptions. The extractor runs 128 configurations through
+the same two GEMM wrappers as the direction checks. It exercises both
+input and weight trainability flags, optional and returned bias, and both
+grouping options. The marker is absent. Calls enter the eager function
+with no autograd context.
+
+`no_grad` checks the quantized value and workspace expression for each
+expert under the same activation and weight quantizer contracts.
+`fresh_iff` characterizes when a marked call's final weight workspace
+agrees with recomputation. Reused data must equal the current quantized
+weight. `fake_real` checks output metadata, absence of saved backward
+tensors, and consistency of the requested column flag with the checkpoint
+trace. The 6,400 quantized calls vary cache presence, column availability,
+microbatch markers, recompute phase, bias and overrides. They have frozen
+weights and no returned bias. These checks do not model calls within
+a live graph capture.
+
+## Padded caller buffers
+
+`GroupedTail.sizes_iff` identifies where tight packing is necessary. It uses
+the actual row count arguments of all four output validations and assumes
+the split contract for BF16, which requires the split sizes to sum to the
+row count. Under the native grouped contract the active prefix may be
+shorter. A requested input gradient has the same row capacity as the input.
+
+The extractor runs public training calls with three experts, optional
+caller buffers, the input gradient enabled or disabled, and zero, one or
+29 extra rows. It checks returned aliases and that the native calls receive
+the same active segments. `prefixes` proves that forward, dgrad and wgrad
+on active rows match the unpadded reference. `trailing_rows` proves the
+prefix and suffix properties of both writes assuming the native primitive
+replaces only its active rows. The tail has no specified initial value for
+an internal allocation. This test assumes discrete BF16 parameters, no
+bias, ordinary immediate wgrad and no alias between distinct arguments.
+
 ## Comparison with Linear
 
 | Area | GroupedLinear scope |
