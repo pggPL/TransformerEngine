@@ -75,20 +75,22 @@ def extract(env):
 
 
 def replay(env):
-    for shape, side, enabled in product(
-        ((), (1,), (2,), (2, 1), (3, 4, 5)), ("eager", "real", "fake"), (False, True)
+    for shape, side, enabled, need in product(
+        ((), (1,), (2,), (2, 1), (3, 4, 5)), ("eager", "real", "fake"), (False, True), (False, True)
     ):
         fn, ctx = context(env, enabled, side != "eager")
         env.update(payloads=[], fake=side == "fake")
-        x = Tensor(shape, F).requires_grad_(True)
+        x = Tensor(shape, F).requires_grad_(need)
         y = env["L2Normalization"]().forward(x)
         assert y.shape == shape
-        if enabled:
+        if enabled and need:
             saved, inv = ctx.saved_tensors
             assert saved is x and inv.dtype == F
             assert inv.shape == ((*shape[:-1], 1) if shape or side == "fake" else ())
             dx, *tail = fn.backward(ctx, Tensor(shape, F))
             assert dx.shape == shape and tail == [None] * 4
+        else:
+            assert not getattr(ctx, "saved_tensors", ())
 
 
 if __name__ == "__main__":

@@ -229,8 +229,10 @@ restoration, exit and both update directions up to the fused update
 kernel. The probes use histories of length two and four and verify
 that the quantizer and global update see the same scale storage and
 the first row of the same history after shrinking or growing. Row
-tokens model copies of history entries. The check assumes no graph
-capture, distributed reduction, competing modules or other group.
+tokens model copies of history entries. Slicing preserves a storage
+token and both cloning and padding allocate a fresh one. The check
+assumes no graph capture, distributed reduction, competing modules
+or other group.
 
 `QuantizeDelayed.history` proves resizing and history reuse.
 `fresh_iff` shows that the update arguments match the requested ones
@@ -246,15 +248,32 @@ update kernel, excluding its arithmetic.
 ## L2 input rank
 
 [check_rank.py](check_rank.py) executes the forward helpers on an
-arbitrary-rank shape and replays 30 calls through the eager and two
+arbitrary-rank shape and replays 60 calls through the eager and two
 registered paths. `L2Rank.saved_shape_iff` proves agreement of the saved
 reciprocal-norm shape exactly for nonempty shape lists, assuming
 PyTorch's last-axis reduction with `keepdim=True`. A scalar has no
 last axis, but the public call accepts it. The reduction preserves
-rank zero and the fake appends a singleton.
+rank zero and the fake appends a singleton. `invocation_iff`
+characterizes the discrepancy with both gradient switches on an
+admitted call, comparing the two implementations independently
+of which one the dispatcher chooses.
 
 A CPU control with `NVTE_TORCH_COMPILE=0` ran the public operation and
 backward on FP32 shapes `()`, `(1,)`, `(2,)` and `(2,1)`. The scalar
 output and gradient had rank zero. Calling the actual real and fake
 forward helpers showed the saved shape discrepancy only in the scalar
-case. This control does not execute a compiled graph.
+case.
+
+On the Ada system above, compiling the public module with
+`torch.compile(op, fullgraph=True)` and the default Inductor backend
+raised a dimension-count assertion in
+`transformer_engine_compile.l2normalization.default` on
+`torch.ones((), device="cuda", requires_grad=True)`.
+Disabling either gradient switch made the scalar call succeed.
+The shape `(1,)` control succeeded through backward. The scalar worked
+with `backend="aot_eager"`, saving two rank-zero tensors. The fake
+forward node in a captured graph instead reported a length-one
+statistic. These observations are specific to this PyTorch build.
+
+For the L2 CPU offload guard and markers, see the
+[shared normalization check](../Norms/CORRECTNESS.md#cpu-offload-markers).
