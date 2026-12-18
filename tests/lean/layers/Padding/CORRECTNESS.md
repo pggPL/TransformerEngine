@@ -39,3 +39,20 @@ the chosen alignment. In particular, one token rounds to 32 under the
 default MXFP8 alignment. Native grouped MXFP8, block FP8 and NVFP4 GEMMs
 require multiples of 128. Use a compatible explicit alignment when feeding
 these paths. Device-side enforcement is outside the proof.
+
+## Directional derivatives
+
+`RowLayout.Derivative.directional` differentiates both forward outputs
+paired with their incoming gradients. Each derivative is the pairing of the
+input direction with the corresponding extracted backward result. Assume a
+symmetric row pairing linear in the first argument, matching input and
+direction shapes per group and a fixed layout. It uses `HasDerivAt` over the
+reals. No trainable parameters or weight-gradient queue enter either layer.
+
+`RowLayout.public_pair` checks both layers in training with matching first
+and current recipe settings, caller alignment and dense descriptors. It
+derives the padded lengths from the actual output blocks, proves forward
+and backward round trips and both directional derivatives, and compares
+the resulting output, saved lengths and gradient slots for fake and real
+children. The original input and the trimmed output cotangent share one
+shape. The padded output cotangent and unpadding input share the other.
