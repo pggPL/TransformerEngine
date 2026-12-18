@@ -20,3 +20,22 @@ the same device with the requested dtype. The context stores no tensors.
 contracts. It assumes that input views and contiguous conversions succeed.
 It does not establish dispatcher support for native row kernels. Python
 traces use three groups, width seven, BF16 and alignment four.
+
+## Recipe selection
+
+`PaddingAdmission.lean` checks the split-count assertions against arbitrary
+lists. Positive alignment is an external precondition. The extractor runs
+both constructors and two forwards with all pairs of ordinary, MXFP8, NVFP4
+and custom recipes, with and without a caller alignment. It uses 0, 1 and
+7 groups and distinct symbolic representatives for the three possible
+alignment sources. The public layers retain the first alignment. A later
+change of recipe does not change it. Assume the same caching behavior on
+other sizes. Paired layers need matching effective alignments.
+
+`same_iff` proves that the identity route applies exactly when every group
+is already aligned. `grouped_alignment` proves that rounding guarantees any
+required multiple on all group sizes exactly when that multiple divides
+the chosen alignment. In particular, one token rounds to 32 under the
+default MXFP8 alignment. Native grouped MXFP8, block FP8 and NVFP4 GEMMs
+require multiples of 128. Use a compatible explicit alignment when feeding
+these paths. Device-side enforcement is outside the proof.
