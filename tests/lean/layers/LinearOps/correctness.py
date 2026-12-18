@@ -7,6 +7,7 @@
 from pathlib import Path
 from types import SimpleNamespace as NS
 
+import blocks
 import metadata
 from abstract import discard, load
 from layers.Activations.ops_meta import (
@@ -102,6 +103,8 @@ def run(env, c, fake):
 
     def get_quantizer(mode, idx):
         role = "gradOutput" if mode == "backward" else ("weight" if idx else "input")
+        if hasattr(c, "format"):
+            return blocks.quantizer(env, c.format, role)
         return quant(env, role, fp8, column=True)
 
     op.get_quantizer = get_quantizer
@@ -166,7 +169,7 @@ def run(env, c, fake):
     return slots + [observe(env, dx, **refs), observe(env, dw, **refs)]
 
 
-def main():
+def setup():
     env = e.environment()
     install(env)
     env["FP8GlobalStateManager"].with_fp8_parameters = lambda: False
@@ -187,6 +190,11 @@ def main():
     Tensor.dim = lambda t: t.ndim
     Tensor.sum = reduce_bias
     Tensor.__add__ = add
+    return env
+
+
+def main():
+    env = setup()
     axes = dict(
         activation=DTYPES,
         mode=("local", "column", "row", "colSP", "rowSP"),
