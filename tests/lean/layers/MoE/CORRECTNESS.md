@@ -95,7 +95,7 @@ the dispatch counts to both grouped layers and the routing weights to the
 activation. `eligibility` characterizes the static requirements on the
 target, tile sizes, chunking, weights and recipes. `uniform_transport`
 shows that the overlapped route requires matched BF16 or MXFP8 settings.
-In contrast, basic dispatch and combine can select different transports.
+Basic dispatch and combine can select different transports.
 
 `window` characterizes the acceptance decision on a recognized five-op
 window given its static settings. It includes shared-buffer identity,
@@ -104,3 +104,109 @@ dimension validator. Assume defined metadata, nonnegative sizes and
 accurate observations of the child validators and weight properties.
 The proof ends at the eligibility decision. It does not execute the
 overlapped GEMMs or establish the accuracy of their arithmetic.
+
+## Composed expert derivative
+
+`network_derivative` handles an arbitrary differentiable expert under a
+local pullback contract. It differentiates the whole objective with
+respect to source tokens, routing weights and expert parameters at
+once, for a fixed routing map and exact conversions. The functions
+`network` and `networkGrad` use projections of the same pure extracted
+calls. Repeated terms denote the same dispatch and backward state.
+
+`straight_through` proves a separate result when token dispatch and
+the combine cotangent use arbitrary conversions. The objective varies
+the expert input from its converted base point with an identity tangent
+and uses the transported cotangent. It assumes high-precision expert
+outputs and received cotangents, and no change from the FP32 cast of
+the routing gradient. This is the derivative of the straight-through
+surrogate. Quantizer rounding itself need not be differentiable.
+
+## Overlapped execution
+
+[check_overlap.py](check_overlap.py) executes `FusedMoE` forward and
+backward, both operand implementations and the grouped weight preparation
+and finalization helpers. It starts at a validated five-op window.
+[MoEOverlap.lean](MoEOverlap.lean) checks the following results.
+
+- `schedule` and `gradients` check eager preparation, both forward calls
+  and both backward collectives. The reverse dispatch runs even if a rank
+  returns no token gradient. A second consumer's routing cotangent is
+  copied before use. `accumulated` proves that scattering the resulting
+  sum accounts for both consumers, assuming a native additive update.
+- `storage` checks saved slots, CPU offload selection and backward GEMM
+  operands. Frozen weights omit their weight-gradient inputs. BF16 saves
+  the FC2 input when needed. MXFP8 requests its recomputation instead.
+  The three digits of each `mx` tag are rowwise, columnwise and
+  GEMM-swizzled flags. An underscore denotes an absent slot.
+- `weight` checks fresh, frozen, main-gradient overwrite and accumulation
+  destinations along with marks and returned gradients.
+- `scale_location` identifies where the routing weight is supplied.
+  `weighting` and `scale_gradient` give value and derivative equivalence
+  for applying the weight before or after a bias-free linear FC2 in
+  exact arithmetic.
+
+The 6144 traces vary BF16, MXFP8 with BF16 weights, MXFP8 primary
+weights, both weight destinations, eager receive sizing, dispatch
+gradients, external routing gradients, CPU offload, gate layout, routing
+index dtype and the presence of symmetric transport storage. Shapes are
+one admissible profile with 67 tokens, 3 experts, 1024 receive rows,
+hidden width 512 and FFN width 768. These are control-flow tests, with
+shape-preserving native contracts, aligned buffers, high-precision
+gradients and no delayed weight gradient. They assume the quantizer,
+offload, main-gradient marking and activation recomputation contracts.
+No separate Python fake implementation exists for the fused GEMMs.
+This proof does not cover the native kernels or physical GPU collectives.
+
+## Symmetric dispatch window
+
+[check_window.py](check_window.py) runs the MXFP8 dispatch-window
+allocator, scale sizing code, view cache and EP finalizer, and lowers
+the storage capacity check. [MoEWindow.lean](MoEWindow.lean) proves
+that rows up to the configured maximum fit in the two slices. For a
+positive hidden width divisible by 512, that limit is exact. The proof
+covers first allocation, reuse, absence of symmetric memory support,
+the cold CUDA graph capture rejection, view-key equality and clearing
+the window and view on teardown, including a throwing backend finalizer.
+Assume a single bootstrapped group with one device and stream and
+successful allocations outside capture. The cache model tracks storage
+identity and size. Native writes and stream synchronization are external
+contracts.
+
+## Several microbatches
+
+`buffered` proves that one main-gradient overwrite followed by any number
+of additions produces the sum of all updates. `untouched` covers the other
+destinations. `main_gradient` identifies this buffer with the derivative
+of the summed expert loss under the local expert contracts. It assumes
+each native GEMM supplies the corresponding expert gradient, with exact
+conversions and additions, no delayed work, and a distinct live EP handle
+for every outstanding call. Each microbatch can have its own route.
+
+## Joint guarantee and comparison with Linear
+
+[MoETransport.lean](MoETransport.lean) gives a single `end_to_end` theorem
+for basic dispatch and combine in the traced training domain. The common
+dimensions index the real and fake signatures, the route, effective token
+values, expert slots, flattened routing weights and backward results.
+The same send and receive switches choose both transport metadata and
+the two conversion functions. The result combines acceptance, alignment,
+the real, fake and eager interfaces, values, delivered gradients, the
+surrogate derivative and the ordinary derivative for exact conversions.
+The value model is per hidden channel and uses high-precision expert
+outputs and dispatch cotangents. `concrete` and `inhabited` exhibit an
+accepted configuration and consistent mathematical child contracts
+with a pass-through expert.
+
+The joint training theorem uses the two traced widths, 71 tokens,
+384 slots, top-k 2 and three experts per rank, with alignment 128.
+The independent admission and algebraic theorems have wider domains.
+The identity and scalar-conversion witnesses establish consistency of
+the abstractions. They do not prove availability of a native backend.
+As for Linear, the native numerical operations remain contracts. The
+assumptions specific to these operations include a live non-overwritten
+route handle, the same receive count for interface comparison and the
+native semantics of rank exchange. No guarantee about accumulated
+rounding error or cross-stream execution follows. The overlapped
+implementation has its own eligibility, state and accumulation results
+above and is outside this basic-operation joint theorem.
