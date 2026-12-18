@@ -77,3 +77,40 @@ operands and distinct per-tensor cache. These BF16 profiles vary FP32 or
 quantized input and quantized incoming gradient independently. They assume
 support for the selected native output quantizers and compatible shapes.
 Kernel availability and quantization error are outside this result.
+
+## GLU interleaving
+
+`--correctness Activations:Interleave` extracts symbolic reshape operands,
+the two transposed axes and fake output widths from SwiGLU, SiTUGLU and
+ClampedSwiGLU. For any positive block size and positive even width
+divisible by twice that size, `aligned`, `same_row` and `inverse` prove
+shape agreement, row independence and inverse permutations.
+`derivative` instantiates the unquantized derivative with these concrete
+permutations. The model assumes dense row-major reshape, transpose and
+native kernels as in the value proofs.
+
+For nonempty inputs and positive block sizes, `agrees_iff` identifies
+the exact additional condition for all real reshapes to succeed. The
+fake path has no corresponding reshape. Outside the compatible layout,
+shape `(1, 2)` with block size two produces a zero tile, so only the fake
+path reports an output. Shape `(4, 10)` with block size two passes reshape
+but mixes rows. The transposed element at flat index 18 comes from index
+20 in the next row. Both statements concern the Python and shape
+contracts before device-specific kernel checks.
+
+## Comparison with module Linear
+
+`ActivationPublic.public_correct` uses the same op, cache, block and
+compilation flags for admission, gradient delivery, saved alias, real/fake
+metadata and the unscaled kernel expressions. `public_extra` connects the
+six other classes to their primitive metadata contracts, including the
+optional extra gradient. Both statements concern the shared dense FP32
+training projection with no offload or neighboring quantizer. Constructor
+admission and the prepared coefficient values are separate obligations.
+
+| Status | Boundary |
+| --- | --- |
+| Source checked | All 19 standalone APIs, kernel routing, derivatives under the stated assumptions, fuser flags and the metadata paths above. |
+| Inapplicable | These ops have no trainable parameters, TP or SP constructor, weight cache, main-gradient buffer or delayed parameter gradient. |
+| Counterexamples | Outside the GLU layout contract, fake can accept a failing reshape and real can mix rows. |
+| Open dependencies | Grouped MLP recomputation uses a separate fused implementation. Native arithmetic, rounding, compiler dispatch, arbitrary views and offload hooks need their own contracts. |
