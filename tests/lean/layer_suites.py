@@ -10,11 +10,13 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 from abstract import ROOT
+from public_arguments import check_arguments
 
 HERE = Path(__file__).resolve().parent
 SUITES = HERE / "layers"
@@ -112,9 +114,13 @@ def compile_module(name):
 def prove(folder, module):
     shutil.copy(folder / (module + ".lean"), ".")
     result = compile_module(module)
+    check_report(module, result)
+    return result
+
+
+def check_report(module, result):
     if "depends on axioms:" not in result and "does not depend on any axioms" not in result:
         raise ValueError(f"{module}: add #print axioms for the main theorem")
-    return result
 
 
 def build(folder, module, script, *, allow_missing_extraction=False):
@@ -128,16 +134,12 @@ def build(folder, module, script, *, allow_missing_extraction=False):
     extracted = "Extracted" + module
     if not allow_missing_extraction or Path(extracted + ".lean").exists():
         compile_module(extracted)
-    result = ""
-    parallel = folder.name + "Parallel"
-    if script == "correctness.py" and folder.name in PARALLEL:
-        result = prove(folder, parallel)
-    result += prove(folder, module)
+    result = prove(folder, module)
     print(f"{module} ({time.monotonic()-start:.2f}s)\n{result}", end="", flush=True)
 
 
 def check(name, kind="layer"):
-    values = kind == "correctness" or (kind == "memory" and name == "Sequential")
+    values = kind == "memory" and name == "Sequential"
     if values and not Path(name + ".olean").exists():
         check(name)
     if kind == "layer":
@@ -151,30 +153,125 @@ def check(name, kind="layer"):
         )
 
 
-def prepare_values(selected, correctness=False):
+def prepare_values(selected):
     imports = {
         mod
         for name in selected
         for path in (SUITES / name).glob("*.lean")
-        if correctness or path.stem in (name, name + "Spec")
+        if path.stem in (name, name + "Spec")
         for mod in re.findall(r"^import (\w+)", path.read_text(), re.MULTILINE)
     }
     if not Path("Operator.olean").exists() and {"Operator", "LinearMath"} & imports:
         subprocess.run([sys.executable, str(HERE / "extract.py")], check=True)
         for module in ("Decisions", "Policy", "LinearMath", "Queue", "Operator"):
             print(compile_module(module), end="", flush=True)
-    if correctness:
-        if not Path("Metadata.olean").exists():
-            print(compile_module("Metadata"), end="", flush=True)
-        if "Fuser" in imports:
-            build(SUITES / "Norms", "Fuser", "fuser_proof.py")
-        for module, folder in (
-            ("NormCorrectnessSupport", "NormLinear"),
-            ("OpsMeta", "Activations"),
-        ):
-            if module in imports:
-                shutil.copy(SUITES / folder / (module + ".lean"), ".")
-                print(compile_module(module), end="", flush=True)
+
+
+def correctness_targets(names, selected):
+    scripts = {
+        "Registration": HERE / "registration.py",
+        "Fuser": SUITES / "Norms/fuser_proof.py",
+        "Softmax": SUITES / "DPA/softmax.py",
+        "AttentionKV": SUITES / "DPA/kv.py",
+    }
+    targets = set()
+    topics = {}
+    for name in sorted(names):
+        folder = SUITES / name
+        scripts[name] = folder / "extract.py"
+        scripts[name + "Correctness"] = folder / "correctness.py"
+        if name in selected:
+            targets.update((name, name + "Correctness"))
+            if name in PARALLEL:
+                targets.add(name + "Parallel")
+        for path in sorted(folder.glob("check_*.py")):
+            suffix = path.stem.removeprefix("check_")
+            if not re.fullmatch(r"[a-z][a-z0-9]*(_[a-z][a-z0-9]*)*", suffix):
+                raise ValueError(f"Bad topic name: {path}")
+            topic = "".join(word.capitalize() for word in suffix.split("_"))
+            module = name + topic
+            if module in scripts or module in names or topic in {"Correctness", "Memory", "Spec"}:
+                raise ValueError(f"Duplicate module: {module}")
+            key = name + ":" + topic
+            topics[key] = module
+            scripts[module] = path
+            if name in selected or key in selected:
+                targets.add(module)
+    unknown = selected - names - topics.keys()
+    if unknown:
+        raise ValueError(f"Unknown correctness suites: {sorted(unknown)}")
+    if {"NormLinear", "NormMLP", "DPA"} & selected:
+        targets.add("Registration")
+    if "DPA" in selected:
+        targets.update(("Softmax", "AttentionKV"))
+    print(f"Selected {len(targets.intersection(topics.values()))} additional topics", flush=True)
+    return targets, scripts
+
+
+def check_correctness(targets, scripts, workers):
+    sources = {}
+    for path in [*HERE.glob("*.lean"), *SUITES.glob("*/*.lean")]:
+        if path.stem in sources:
+            raise ValueError(f"Duplicate Lean file: {path}")
+        sources[path.stem] = path
+    generators = {"Extracted" + name: path for name, path in scripts.items()}
+    generators["Decisions"] = HERE / "extract.py"
+    known = sources.keys() | generators.keys()
+    if targets - sources.keys():
+        raise FileNotFoundError(f"Missing Lean proofs: {sorted(targets - sources.keys())}")
+    env = dict(os.environ, PYTHONPATH=str(HERE), PYTHONDONTWRITEBYTECODE="1")
+
+    def prepare(name):
+        file = Path(name + ".lean")
+        if name in generators:
+            with tempfile.TemporaryDirectory(dir=".") as scratch:
+                subprocess.run(
+                    [sys.executable, str(generators[name])], cwd=scratch, env=env, check=True
+                )
+                (Path(scratch) / file).replace(file)
+        else:
+            shutil.copy(sources[name], file)
+        imports = set(re.findall(r"^import (\w+)", file.read_text(), re.MULTILINE))
+        if name in scripts:
+            imports.add("Extracted" + name)
+        return imports & known
+
+    # Read imports from generated files too. Each module runs at most once in the fresh QA directory.
+    active, needs, done, started = {}, {}, set(), {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+
+        def request(name):
+            if name in started:
+                return
+            started[name] = time.monotonic()
+            if Path(name + ".olean").is_file():
+                done.add(name)
+            else:
+                active[pool.submit(prepare, name)] = name, False
+
+        for name in sorted(targets):
+            request(name)
+        while active:
+            for future in wait(active, return_when=FIRST_COMPLETED).done:
+                name, compiling = active.pop(future)
+                result = future.result()
+                if compiling:
+                    if name in targets or name in scripts:
+                        check_report(name, result)
+                    if result:
+                        elapsed = time.monotonic() - started[name]
+                        print(f"{name} ({elapsed:.2f}s)\n{result}", end="", flush=True)
+                    done.add(name)
+                else:
+                    needs[name] = result
+                    for dep in sorted(result):
+                        request(dep)
+            for name in list(needs):
+                if needs[name] <= done:
+                    active[pool.submit(compile_module, name)] = name, True
+                    del needs[name]
+    if needs:
+        raise ValueError(f"Cyclic imports: {sorted(needs)}")
 
 
 def prepare_memory(selected):
@@ -207,22 +304,21 @@ def main():
     if kind == "memory":
         names.add("Linear")
     selected = set(args) or names
-    if not selected <= names:
+    if kind != "correctness" and not selected <= names:
         raise ValueError(f"Unknown layer suites: {sorted(selected - names)}")
     if kind != "layer":
-        check_files(names, selected, kind)
-    if kind == "memory":
-        prepare_memory(selected)
-    else:
-        prepare_values(selected, kind == "correctness")
-    if kind == "correctness" and {"NormLinear", "NormMLP", "DPA"} & selected:
-        build(HERE, "Registration", "registration.py")
-    if kind == "correctness" and "DPA" in selected:
-        build(SUITES / "DPA", "Softmax", "softmax.py")
-        build(SUITES / "DPA", "AttentionKV", "kv.py")
+        check_files(names, selected & names, kind)
     workers = int(os.environ.get("TE_LEAN_JOBS", "4"))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        list(pool.map(lambda name: check(name, kind), sorted(selected)))
+    if kind == "correctness":
+        check_arguments(MODULES, OPS)
+        check_correctness(*correctness_targets(names, selected), workers)
+    else:
+        if kind == "memory":
+            prepare_memory(selected)
+        else:
+            prepare_values(selected)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(lambda name: check(name, kind), sorted(selected)))
     if kind == "layer" and {"DPA", "MHA", "Transformer"} <= selected:
         print(compile_module("Composition"), end="")
     count = len(selected)
