@@ -31,3 +31,41 @@ cache, sufficient external inputs and matching output cotangents. For a
 public call, start with empty side outputs and an empty accumulator for
 side input gradients. Named internal channels, repeated parameter storage,
 nondefault kwargs, hooks and in-place interference are outside this model.
+
+## Public call and cache
+
+[check_admission.py](check_admission.py) runs the full Sequential class
+with abstract modules. It extracts the first argument-count guard from
+`OperationFuser.__call__`. [SequentialAdmission.lean](SequentialAdmission.lean)
+proves that the groups consume exactly the original total arity. With
+coherent groups and default kwargs, the forward returns the reference
+state iff at least that many extra inputs are available. Surplus inputs
+remain unused. The caller only sees the main result and extra outputs.
+
+`stale_iff` and `invalidation` check a single named module with and
+without a first forward, for ten possible edits. Index assignment,
+registration, insertion, deletion by index, append, extend, pop and reset
+invalidate the groups. Assigning or deleting a named child through
+PyTorch's inherited attribute API leaves populated groups intact.
+`replacement` characterizes when this is observable for arbitrary
+old and replacement functions. For Identity replaced by ReLU on input
+−1, both the output and the derivative differ. A minimal runtime check is
+
+```python
+m = te.ops.Sequential({"a": torch.nn.Identity()})
+x = torch.tensor([-1.0], requires_grad=True)
+m(x)
+m.set_submodule("a", torch.nn.ReLU())
+y = m(x)
+y.sum().backward()
+```
+
+The observed output and gradient are −1 and 1. Both should be zero.
+Assigning `m[0]` instead invalidates the cache. The extractor models
+the inherited attribute operations as direct updates to the module map.
+
+`keyword_iff` measures nine keyword routing cases over a plain module
+between two basic operations. An index targeting the second occurrence
+of a reused operation routes its kwargs to the first occurrence because
+resolution uses object identity. The comparison uses the position of
+the requested index. It does not assert how the child handles the kwargs.
