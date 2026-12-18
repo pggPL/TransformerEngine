@@ -18,13 +18,34 @@ theorem fresh_iff (c : Request) :
   grind
 
 theorem stale_dtype :
-    let c : Request := ⟨false, false, false, false, false, true, false, false, .basic⟩
+    let c : Request := ⟨false, false, false, false, false, true, false, false, false, .basic⟩
     quantized c ∧ gradHybrid c ∧ ¬c.hybrid := by decide
 
 theorem stale_scale :
-    let c : Request := ⟨false, true, false, false, true, true, true, false, .biased⟩
+    let c : Request := ⟨false, true, false, false, true, true, true, false, false, .biased⟩
     ¬inputPower c ∧ ¬weightPower c ∧ ¬gradPower c ∧ c.power := by decide
 
+theorem changed_iff (c : Request) :
+    pendingPower c ≠ c.firstPower ↔
+      c.pending ∧ ¬c.reset ∧ (¬c.persistent ∨ c.override) ∧ c.power ≠ c.firstPower := by
+  simp [pendingPower]
+  grind
+
+theorem both_iff (c : Request) :
+    expected c ∧ pendingPower c = c.firstPower ↔ c.reset ∨
+      ((c.override ∨ c.firstHybrid = c.hybrid) ∧
+       (c.power = c.firstPower ∨ (¬c.pending ∧ (¬c.persistent ∨ c.override)))) := by
+  rw [fresh_iff]
+  have := changed_iff c
+  grind
+
+theorem changed_backward :
+    let c : Request := ⟨false, false, false, false, true, true, true, false, true, .basic⟩
+    ¬c.firstPower ∧ pendingPower c := by decide
+
+#print axioms changed_iff
+#print axioms both_iff
+#print axioms changed_backward
 #print axioms fresh_iff
 #print axioms stale_dtype
 #print axioms stale_scale

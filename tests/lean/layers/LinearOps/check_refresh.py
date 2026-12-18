@@ -5,6 +5,7 @@
 """Measure the FP8 settings that reach the native calls after a recipe change."""
 
 from pathlib import Path
+
 from layers.Activations.ops_public import BITS, table
 from layers.LinearOps.public import Value, construct, linear_environment, prepare
 from layers.Norms.fuser import context
@@ -27,7 +28,7 @@ def setup():
     state = actual["FP8GlobalStateManager"]
     state.with_fp8_parameters = lambda: False
     env["FP8GlobalStateManager"] = state
-    actual["torch"].is_grad_enabled = lambda: True
+    actual["torch"].is_grad_enabled = lambda: env["torch"].is_grad_enabled()
     quantize = env["tex"].quantize
 
     def quant(x, q):
@@ -44,18 +45,26 @@ def setup():
     return env
 
 
-def invoke(env, c):
+def invoke(env, c, *, outside):
     op = construct(env, c.path == "basic", c.path == "biased", 16, 32)
     prepare(op, True, True, True, size=16)
     call = env["OperationFuser"]([op]) if c.persistent else op.forward
 
-    def execute(recipe):
+    def start(recipe):
         env["events"] = []
         env["raw"]["active"] = recipe
         fn, ctx = context(env, True, c.jit)
         x = Value((16, 16), "a.x")
         x.requires_grad = True
         y = call(x)
+        return fn, ctx, x, y, env["events"], recipe
+
+    def finish(state):
+        fn, ctx, x, y, events, recipe = state
+        env["events"] = events
+        if outside:
+            env["raw"]["active"] = None
+            context(env, False, c.jit)
         dx, *rest = fn.backward(ctx, Value(y.shape, "a.g"))
         assert dx.shape == x.shape and rest[4].shape == op.weight.shape
         data = env["events"]
@@ -80,21 +89,32 @@ def invoke(env, c):
         env["check_recipe_support"](obj)
         return obj
 
-    first = execute(make(c.firstPower, c.firstHybrid))
-    assert first == (c.firstPower, c.firstPower, True, c.firstPower, c.firstHybrid)
+    first = start(make(c.firstPower, c.firstHybrid))
+    earlier = None if c.pending else finish(first)
     if c.reset:
-        execute(None)
-    return execute(make(c.power, c.hybrid, "high_precision" if c.override else None))
+        finish(start(None))
+    second = finish(start(make(c.power, c.hybrid, "high_precision" if c.override else None)))
+    if c.pending:
+        earlier = finish(first)
+    assert earlier[:3] == (c.firstPower, c.firstPower, True) and earlier[4] == c.firstHybrid
+    return (*second, earlier[3])
 
 
 def main():
     env = setup()
     axes = dict.fromkeys(
-        "reset persistent override firstPower power firstHybrid hybrid jit".split(), BITS
+        "reset persistent override firstPower power firstHybrid hybrid jit pending".split(), BITS
     )
     axes["path"] = ("basic", "linear", "biased")
-    names = "inputPower weightPower quantized gradPower gradHybrid".split()
-    output = table("Request", axes, [(name, "Bool") for name in names], lambda c: invoke(env, c))
+    names = "inputPower weightPower quantized gradPower gradHybrid pendingPower".split()
+
+    def run(c):
+        events = invoke(env, c, outside=True)
+        if not c.pending:
+            assert events == invoke(env, c, outside=False)
+        return events
+
+    output = table("Request", axes, [(name, "Bool") for name in names], run)
     Path("ExtractedLinearOpsRefresh.lean").write_text(
         """namespace LinearOpsRefresh
 inductive Path where
