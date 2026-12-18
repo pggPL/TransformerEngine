@@ -212,6 +212,48 @@ theorem main_grad_sum (c : Config) (p : P e n k) (a : Batch e n k) (rest : List 
     | cons b tail ih => simp [ih, fused_value hk, add_assoc]
   simp [fold, fused_value hk]
 
+def expertObjective (op : Ops n k) (c : Config) (p : P e n k) (v : Fin e → W n k)
+    (i : Fin e) (t : ℝ) (b : Batch e n k) :=
+  let args := move p v 0 t
+  loss args b.x b.g 0 i (python op c (pack args b.x b.g))
+
+private theorem fixedRows (t : ℝ) (x : List (V k)) :
+    shiftRows t x (List.replicate x.length 0) = x := by
+  induction x with
+  | nil => simp [shiftRows]
+  | cons a xs ih => simp [shiftRows, List.replicate_succ, shift] at ih ⊢; exact ih
+
+include hk in
+private theorem expert_derivative (c : Config) (p : P e n k) (v : Fin e → W n k)
+    (i : Fin e) (b : Batch e n k) :
+    HasDerivAt (fun t => expertObjective ops c p v i t b)
+      (TELinear.pair (b.update i) (v i)) 0 := by
+  have observed := fun t => loss_eq hk c (move p v 0 t) b.x b.g 0 i b.aligned
+  have main := batch (c.bias && !c.ret) (b.x i) (List.replicate (b.x i).length 0)
+    (b.g i) (p.weight i) (v i) (p.bias i) 0 (by simp) (b.aligned i)
+  simp only [expertObjective, observed]
+  simp only [fixedRows, frozen_pair] at main
+  simpa [move, Batch.update, dot] using main
+
+include hk in
+theorem minibatch_derivative (c : Config) (p : P e n k) (v : Fin e → W n k)
+    (a : Batch e n k) (rest : List (Batch e n k)) :
+    let final := rest.foldl (fusedStep ops c false) (fusedStep ops c true p a)
+    HasDerivAt (fun t => ∑ i, ((a :: rest).map (expertObjective ops c p v i t)).sum)
+      (∑ i, TELinear.pair (final.main i) (v i)) 0 := by
+  refine HasDerivAt.fun_sum fun i _ => ?_
+  rw [main_grad_sum hk]
+  suffices h : ∀ bs : List (Batch e n k),
+      HasDerivAt (fun t => (bs.map (expertObjective ops c p v i t)).sum)
+        (TELinear.pair (bs.map fun b => b.update i).sum (v i)) 0 from h _
+  intro bs
+  induction bs with
+  | nil => simpa [TELinear.pair] using (hasDerivAt_const (0 : ℝ) (0 : ℝ))
+  | cons b tail ih =>
+    simpa [TELinear.pair, add_mul, Finset.sum_add_distrib] using
+      (expert_derivative hk c p v i b).fun_add ih
+
+#print axioms minibatch_derivative
 #print axioms layer_derivative
 #print axioms main_grad_sum
 end

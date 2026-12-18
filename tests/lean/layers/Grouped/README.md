@@ -43,6 +43,7 @@ flags and a direct backward call, even when autograd would skip it.
 `Contract` assumes per-expert GEMMs and reductions implement the specified
 row operations. The extraction, tensor views and packing, saved-state
 round trip, hardware support and ordinary autograd accumulation are trusted.
-The proof does not establish floating-point accuracy, differentiate the
-row primitives, or cover quantized, distributed, offloaded or debug execution,
-preallocated buffers, hooks or multiple outstanding backward calls.
+The [correctness checks](CORRECTNESS.md) extend this result with derivatives,
+public admission, preallocated buffers, quantized operands, cache behavior,
+multiple pending backwards and metadata. They do not establish floating-point
+accuracy, hook side effects, distributed weight wrappers, offload or debugging.
