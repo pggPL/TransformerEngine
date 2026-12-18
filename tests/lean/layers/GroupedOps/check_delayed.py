@@ -120,6 +120,12 @@ class Capture:
 
 def main():
     cap = Capture()
+    store = cap.store(True)
+    for i in range(3):
+        store.put([i], lambda x, captured=i: (x, captured))
+    for i in range(3):
+        assert store.pop() == ((i, i), [i])
+    assert store.context.empty()
     flags = "bias scaled dw fuse overwrite graph prior".split()
     runs = 0
     cases = []
