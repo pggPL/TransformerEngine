@@ -133,6 +133,45 @@ theorem main_gradient {o : Ops m n k e} (h : Contract o exactConversions)
   rw [buffered]
   exact total h a θ v _ localGrad
 
+def update (add : Vec p → Vec p → Vec p) (mode : Mode) (existing next : Vec p) :=
+  if (dest mode).target = "main" then (if (dest mode).add then add existing next else next)
+  else existing
+
+private theorem telescoping {α : Type} (ideal actual : α → Vec p)
+    (add : Vec p → Vec p → Vec p) (error : α → ℝ) (i : Fin p)
+    (xs : List α) (input target : Vec p)
+    (localBound : ∀ b ∈ xs, ∀ prev, |add prev (actual b) i - (prev i + ideal b i)| ≤ error b) :
+    let step := fun acc b => update add .accumulate acc (actual b)
+    |xs.foldl step input i - (target + (xs.map ideal).sum) i| ≤
+      |input i - target i| + (xs.map error).sum := by
+  induction xs generalizing input target with
+  | nil => simp
+  | cons x xs ih =>
+    have step : |add input (actual x) i - (target + ideal x) i| ≤
+        |input i - target i| + error x := by
+      refine (abs_sub_le _ (input i + ideal x i) _).trans ?_
+      rw [Pi.add_apply, add_sub_add_right_eq_sub, add_comm |input i - target i|]
+      exact add_le_add (localBound x (by simp) input) le_rfl
+    have tail := ih (add input (actual x)) (target + ideal x)
+      (fun b hb => localBound b (List.mem_cons_of_mem _ hb))
+    simp only [List.foldl_cons, List.map_cons, List.sum_cons, ← add_assoc]
+    exact tail.trans (add_le_add step le_rfl)
+
+theorem rounding (o : Ops m n k e) (a : Expert n p) (θ existing : Vec p) (i : Fin p)
+    (b : Batch m n k e) (xs : List (Batch m n k e))
+    (actual : Batch m n k e → Vec p) (add : Vec p → Vec p → Vec p)
+    (error : Batch m n k e → ℝ)
+    (first : |actual b i - job o a θ b i| ≤ error b)
+    (steps : ∀ z ∈ xs, ∀ prev,
+      |add prev (actual z) i - (prev i + job o a θ z i)| ≤ error z) :
+    let start := update add .overwrite existing (actual b)
+    let step := fun acc z => update add .accumulate acc (actual z)
+    |xs.foldl step start i - ((b :: xs).map (job o a θ)).sum i| ≤
+      ((b :: xs).map error).sum := by
+  exact (telescoping (job o a θ) actual add error i xs (actual b) (job o a θ b) steps).trans
+    (add_le_add first le_rfl)
+
+#print axioms rounding
 #print axioms untouched
 #print axioms buffered
 #print axioms main_gradient
