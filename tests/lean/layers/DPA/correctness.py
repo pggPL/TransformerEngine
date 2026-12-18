@@ -83,13 +83,23 @@ class Tensor:
             del out[axis]
             return tuple(out)
 
-        return tuple(
+        parts = tuple(
             Tensor(remove(self.shape), self.dtype, self.device, strides=remove(self.strides))
             for _ in range(self.shape[axis])
         )
+        for i, t in enumerate(parts):
+            t.parts = parts
+            t.source = self
+            if self.term == "packed":
+                t.term = "x." + "qkv"[-len(parts) + i]
+        return parts
 
     def as_strided(self, shape, strides):
-        return Tensor(shape, self.dtype, self.device, self.term, strides)
+        assert self is self.parts[0]
+        assert tuple(shape) == self.source.shape and tuple(strides) == self.source.strides
+        out = Tensor(shape, self.dtype, self.device, self.term, strides)
+        out.parts = self.parts
+        return out
 
     def __getitem__(self, index):
         if self.term == "rng":
@@ -114,6 +124,16 @@ class Backend(dict):
         return x
 
 
+def split(tensor, axis, sizes):
+    assert sizes == [1] * tensor.shape[axis]
+
+    def squeezed(t, dim):
+        assert dim == axis
+        return t
+
+    return tuple(NS(squeeze=partial(squeezed, t)) for t in tensor.unbind(axis))
+
+
 def environment():
     env, owner = setup()
     env["owner"] = owner
@@ -136,6 +156,7 @@ def environment():
         field=dataclasses.field,
         MXFP8TensorStorage=Unsupported,
         QuantizedTensorStorage=Unsupported,
+        SplitAlongDim=NS(apply=split),
         Float8Quantizer=Unsupported,
         FusedAttnBackend=Backend(F16=1, No_Backend=0),
         _F16_RNG_ELTS_PER_THREAD=1,
@@ -265,7 +286,7 @@ def inputs(fmt, packing):
         axis = -2 if packing.endswith("Head") else -3
         packed = list(k.shape)
         packed.insert(len(packed) + axis + 1, count)
-        buf = Tensor(packed, "d.dtype", DEVICE)
+        buf = Tensor(packed, "d.dtype", DEVICE, "packed")
         layout = fmt[: axis + 1] + str(count) + fmt[axis + 1 :]
         kwargs["qkv_interleave_dim"] = axis
         if count == 3:
@@ -335,8 +356,7 @@ def run(env, fmt, packing, flags, mode):
         p = graph.params
         ts = graph.tensors
         operands = [slot(ts.get(name)) for name in ("q", "k", "v", "bias", "sink")]
-        if packing == "plain":
-            terms.append("⟨" + ", ".join(operands) + "⟩")
+        terms.append("⟨" + ", ".join(operands) + "⟩")
         assert p["cu_seqlens_q"].term == "cuQ" and p["cu_seqlens_kv"].term == "cuKV"
         assert p["dropout"] == layer.attention_dropout and ts["attn_scale"].term == (0.125,)
         if c.dropout:
@@ -385,8 +405,13 @@ def run(env, fmt, packing, flags, mode):
         fn = "_fused_attn_backward_fake" if mode == "fake" else "_fused_attn_backward_op_impl"
         grads = tuple(map(materialize, env[fn](specs(bwd) if mode == "fake" else bwd)))
         observations.extend((out, maximum, *saved, *restored, *grads))
-        if mode != "fake" and packing == "plain":
-            gradients.extend(map(slot, grads[:5]))
+        if mode != "fake":
+            dq, dk, dv, db, ds, dqkv, dkv = grads
+            if dqkv is not None:
+                dq, dk, dv = dqkv.parts
+            if dkv is not None:
+                dk, dv = dkv.parts
+            gradients.extend(map(slot, (dq, dk, dv, db, ds)))
         return out, maximum
 
     eager_calls = []
@@ -489,11 +514,13 @@ def emit():
             terms, _ = explore(keys, lambda f: run(env, fmt, pack, f, mode))
             defs.append(f"| (.{fmt}, .{pack}) => [" + ",\n    ".join(map(render, terms)) + "]")
     for mode in ("eager", "values", "checkpoint"):
-
-        def values(flags):
-            return run(env, "bshd", "plain", flags, mode)
-
-        terms, _ = explore(keys, values)
+        results = {}
+        for fmt, pack in layouts:
+            terms, _ = explore(keys, lambda f: run(env, fmt, pack, f, mode))
+            results.setdefault(terms, []).append(f"(.{fmt}, .{pack})")
+        assert len(results) == 1, (mode, results)
+        ((terms, checked),) = results.items()
+        defs.append(f"\ndef {mode}Layouts : List Layout := [" + ", ".join(checked) + "]")
         args, *rest = map(render, terms)
         replay = ""
         if mode == "checkpoint":

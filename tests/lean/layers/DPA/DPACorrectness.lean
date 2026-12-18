@@ -29,6 +29,14 @@ def active (c : Flags) (x : Args T) : Args T :=
 inductive Route where
   | compiled | direct | recompute
 
+theorem coverage (l : Layout) :
+    l ∈ valuesLayouts ∧ l ∈ eagerLayouts ∧ l ∈ checkpointLayouts := by
+  have h : ∀ a : Layout, a ∈ valuesLayouts → a ∈ eagerLayouts ∧ a ∈ checkpointLayouts :=
+    fun _ m => ⟨m, m⟩
+  suffices l ∈ valuesLayouts from ⟨this, h _ this⟩
+  rcases l with ⟨fmt, pack⟩
+  cases fmt <;> cases pack <;> simp [valuesLayouts]
+
 def applyRoute (route : Route) (o : Native T) (c : Flags) (x : Args T) (g : T) : Result T :=
   match route with
   | .compiled => values o c x g
@@ -67,6 +75,7 @@ theorem forward_adjoint {o : Native T} {attention : Args T → T} {jvp : Args T 
 #print axioms meta_equal
 #print axioms metadata
 #print axioms routes
+#print axioms coverage
 #print axioms forward_adjoint
 
 end DPAProof
