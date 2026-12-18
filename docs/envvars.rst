@@ -441,6 +441,18 @@ Kernel Configuration
 Torch Compilation and Fusion
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+.. envvar:: NVTE_USE_LINEAR_EXECUTOR
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: Set to ``1`` before importing Transformer Engine to try the experimental
+                 native PyTorch Linear executor in eager mode and with ``torch.compile``.
+                 It supports local contiguous 2D matrices with matching FP32, FP16 or BF16
+                 types and default FP8 current scaling with FP16 or BF16 operands.
+                 Training requires gradients for all operands. Weight caching, partial
+                 gradients, distributed execution and other unsupported configurations
+                 use the existing Linear path.
+
 .. envvar:: NVTE_TORCH_COMPILE
 
    :Type: ``int`` (0 or 1)

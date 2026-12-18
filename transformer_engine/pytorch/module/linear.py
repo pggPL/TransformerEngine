@@ -16,6 +16,7 @@ import transformer_engine_torch as tex
 from transformer_engine.common.recipe import Recipe
 
 from transformer_engine.pytorch.device import te_device_type
+from . import _linear_executor
 from .base import (
     dequantize_unusable_grad_output,
     fill_userbuffers_buffer_for_all_gather,
@@ -2597,7 +2598,15 @@ class Linear(TransformerEngineBaseModule):
                     )
                     use_compiled_op = False
 
-            if use_compiled_op:
+            plan = _linear_executor.make_plan(fwd_args) if _linear_executor.ENABLED else None
+            if plan is not None:
+                check_gemm_dims(inp, weight_tensor)
+                out = _linear_executor.PlannedLinear.apply(
+                    inp, weight_tensor, linear_bias_tensor, plan
+                )
+                new_weight_workspace = None
+                returned_input = inp
+            elif use_compiled_op:
                 check_gemm_dims(inp, weight_tensor)
                 out, new_weight_workspace = _linear_op(fwd_args)
                 # Compiled op does not support returning input if it requires grad.
