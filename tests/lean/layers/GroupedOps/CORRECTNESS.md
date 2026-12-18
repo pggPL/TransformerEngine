@@ -58,6 +58,25 @@ extractor bypasses the LRU cache to check its underlying predicate. Dispatch
 admission does not establish support inside a selected kernel or include every
 initialization and parameter materialization check. Neither op implements TP/SP.
 
+## Joint training contract
+
+`GroupedOps.Complete.layer` in `GroupedOps:Admission` puts both projections
+on the intersection of the admission, value and metadata domains. One call
+chooses the batch axis or expert routing, dimensions, parameter packing,
+bias and scaling, trainability, saved inputs and accumulation mode. Lean
+proves that the constructor and route pass, dispatch returns the expected
+metadata, each of the three results equals its mathematical reference,
+and each input gradient has the correct row count. The derivative of the
+sum of the three losses pairs with the delivered gradients including fused
+writes. This uses the dense BF16 metadata profiles above, high-precision
+training with the plain recipe, immediate wgrad, group split alignment one,
+and exact-real products under the child contract. Matrix entries, gradients
+and directions are arbitrary subject to the frozen-parameter restrictions.
+`inhabited` checks concrete batch, packed and split examples.
+`child_exists` constructs a GEMM and reduction model satisfying the contract.
+The more general sizes in the admission proof and the quantized products
+below remain separate results.
+
 ## Deferred weight gradients
 
 `GroupedOps:Delayed` extends the unquantized training checks with 256 executions
@@ -68,8 +87,18 @@ an existing ordinary gradient. A second pop on the empty queue is idle.
 `delayed_derivative` uses that result in the real derivative. `microbatches`
 proves the total over arbitrary lists of completed per-expert writes, including
 fused BatchedLinear, with optional first overwrite and subsequent additions.
-This assumes FIFO execution, retained operands, no interfering writes and
-hooks that preserve the buffers.
+
+`captured_dispatch` connects each queued write to the source trace. The
+extractor also enqueues three distinct callbacks and checks FIFO order.
+`Runs` models any interleaving of enqueue and nonempty pop for one fused
+weight. `conservation` counts pending jobs and hooks and proves that draining
+the current queue yields the same value as completing all writes in order.
+`run_exists` constructs a complete schedule. With a first overwrite followed
+by additions, `flushed` identifies the final value and `run_derivative`
+uses it in the directional derivative of the sum of microbatch losses.
+`rounding` bounds per-entry error by the sum of supplied local error bounds.
+This assumes FIFO execution, retained operands and overwrite flags, one hook
+per job preserving the buffer and no interfering writes.
 
 ## Batched quantization
 
@@ -82,4 +111,24 @@ gradient writes in terms of arbitrary effective quantizations. `replay_iff`
 proves exactly when saving the original input and requantizing it leaves the
 result unchanged. These profiles start with high-precision weights, assume
 correct native GEMM layout interpretation and make no derivative claim for
-quantization. Grouped recipe selection does not imply a quantized value proof.
+quantization.
+
+## Quantized experts
+
+`GroupedOps:Experts` checks 320 training profiles through the two GroupedLinear
+paths. It executes the homogeneous split-quantization wrapper, packed and
+discrete parameters, current and MXFP8 quantizer interfaces, prequantized MXFP8
+inputs or gradients with packed weights, fused bias reduction and the separate
+scaled reductions. The native split, packing, requantization and GEMM calls
+are contracts. The extractor checks group order, offsets and availability
+of each operand orientation. It models one expert at a time, including the
+empty expert, with high-precision initial weights and immediate wgrad.
+
+`products` characterizes all returned results and the main-gradient buffer
+using independent effective operands for forward, dgrad and wgrad.
+`dispatch` equates the two paths when those effective operands agree.
+`bias_from_original` proves that bias and scale reductions use the incoming
+gradient before local quantization. For prequantized inputs and gradients
+the starting values denote their dequantized contents. Quantizer state,
+cross-expert scaling, numerical error and differentiation through quantization
+remain outside these identities.
