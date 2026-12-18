@@ -39,7 +39,9 @@ def run(env, c, fake):
         [ctx],
         x,
         basic_op_kwargs=[{}],
-        prev_op_grad_output_quantizer=quant(env, "gradInput", c.quantize, column=True),
+        prev_op_grad_output_quantizer=quant(
+            env, "gradInput", c.quantize, column=True, recipe=getattr(c, "format", "current")
+        ),
     )
     y, extras, aux = compute(env, op, args, fake)
     op.forward_setup_context([ctx], args, aux)
@@ -113,13 +115,18 @@ end BiasMeta
 """
 
 
-def main():
+def setup():
     env = e.classes()
     install(env)
     Tensor.__add__ = add
     Tensor.dim = lambda t: t.ndim
     Tensor.sum = reduce_bias
     env["torch"].promote_types = lambda a, b: a if a == b else "fp32"
+    return env
+
+
+def main():
+    env = setup()
     axes = dict(
         activation=DTYPES,
         bias=DTYPES,
