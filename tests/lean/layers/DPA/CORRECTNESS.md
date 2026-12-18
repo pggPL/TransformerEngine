@@ -14,6 +14,43 @@ return, including backend rejection. For a checkpoint this requires the
 same metadata transformation on equal child observations. Instantiate
 observations with the whole forward, saved and backward metadata.
 
+## Joint public profile
+
+[check_joint.py](check_joint.py) executes the public DPA and
+`FusedAttention` constructors and forwards, the padding decision,
+`get_attention_backend`, and the three gradient and three metadata
+paths described below. [DPAJoint.lean](DPAJoint.lean) connects this
+single trace family to the independent layout and derivative formulas.
+`public_contract` shows that admission is equivalent to successful
+execution with the specified value, gradient tuple, adjoint identity
+and 43 metadata entries on all three custom-op interpretations.
+`nonempty` gives a witness in the model.
+
+The shared domain uses fresh caches, FP16 cross attention in BSHD,
+sequence lengths 128, batch two, eight local heads, four local groups,
+width 64, training, enabled gradients, SM90 and cuDNN 9.23. It varies
+TP size 1 or 2 with matching global heads and groups, post-scale bias,
+learnable offset, maximum logits and dropout. Three adverse switches
+request three global groups, change V width to 32 without changing
+the constructor, or reject the native plan. Flash and unfused backends
+are disabled. Each of the eager, compiled and checkpoint traces must
+give the same admission predicate. On admitted inputs the compiled
+op is also run separately through real, fake and mixed setup.
+Checkpointing takes the eager fallback. The metadata comparison concerns
+the corresponding operation without checkpointing.
+
+`offset_derivative` folds an arbitrary list of these calls with the same
+learnable offset. It pairs the sum of the delivered offset gradients with
+an arbitrary direction and obtains the sum of the loss derivatives.
+`order_independent` covers permutations of the calls. This assumes
+zero initial gradient, additive pairing, exact accumulation once per
+call and a fixed native operator, including the randomness used by replay.
+
+The base class, allocator, separate layout detection, bucket identity,
+native support query, graph execution and autograd services use contracts.
+In particular, the witness assumes native support. The independent
+projections below vary more settings, each under its own preconditions.
+
 ## Public admission and caching
 
 [check_admission.py](check_admission.py) executes the constructor and
@@ -83,6 +120,54 @@ The native graph probe returns either the requested family or a miss.
 
 These are filter and descriptor checks. Kernel acceptance, FP8 arithmetic
 and FP8 backward execution remain separate obligations.
+
+## Head padding
+
+[check_padded.py](check_padded.py) executes the padding decision,
+including the second backend probe and its cache. It also executes
+the public wrapper, `_pad_qkv_head_dim` and `_trim_output`.
+[DPAPadded.lean](DPAPadded.lean) checks when the preferred padded
+backend was unavailable for the original widths. The probe contract
+uses fused preference if both fast backends are available. The cache
+projection varies explicit invalidation, packed status, training and
+the fused backend environment flag on a second lookup.
+
+The public profile uses Q/K width 64, V width 32, 64 or 128, BSHD or
+THD and an eligible fused child, with optional checkpoint and maximum
+logits. Python checks per-head slicing and the unmodified scale.
+`similarity` proves that the padded dot product agrees with the original
+one for every pair of rows. `trim_adjoint` proves the pairing rule for
+incoming gradients. This uses exact zero extension, coordinate-preserving
+reshape and zero-annihilating scalar multiplication. Remaining backend
+derivatives and replay use their child contracts.
+
+## Packed input and gradient aliasing
+
+[check_packed.py](check_packed.py) executes `_unpack_packed_qkv` and the
+eager dense `SplitAlongDim.forward` and `.backward` methods.
+[DPAPacked.lean](DPAPacked.lean) checks input exclusivity, required
+operands, inference exclusion, rank, packed axis, lane count and final
+stride on BSHD and THD profiles. The Python check also checks the
+derived layout and logical Q/K/V order.
+
+The backward projection uses symbolic head count H, width D and stride s
+of the dimension following the split axis. It assumes that PyTorch
+unsqueezes the cotangents with stride Hs for axis -3 and Ds for axis -2.
+Gradients either share storage with lane offsets iHD or iD, or differ by
+allocation, stride or a nonzero first offset. `reconstruction` identifies
+the view path and checks concatenation order on the copy path.
+`alias_iff` proves that every address on the view path agrees with
+the intended gradient exactly when s = D or s = 1 respectively. This
+uses positive H and D and storage large enough for both interpretations.
+Dense packed backend gradients satisfy these conditions.
+
+The internal helper also accepts a non-dense counterexample
+(`singleton_KV`). For THD, packed KV shape (1, 2, 1, 1) and axis -3,
+use K and V cotangents from `torch.arange(3.)` with shapes (1, 1, 1),
+strides (3, 2, 1) and storage offsets 0 and 1. Calling autograd on the
+two views from `_unpack_packed_qkv` yields [0, 2] instead of [0, 1].
+This demonstrates a failure in the helper. Generation of these incoming
+strides by a public attention backend has not been established.
 
 ## Unfused attention
 
@@ -193,3 +278,14 @@ FP8, CPU offloading, inference, context parallelism, score modification,
 alternative backward kernels or mixed-mask policies. See [routing](README.md)
 for backend selection, [KV and THD](KV.md) and [softmax](SOFTMAX.md) for
 the separate helper checks.
+
+## Comparison with Linear
+
+| Obligation | Result and boundary |
+|---|---|
+| Admission, constructor, forward and backward | The joint profile checks one nonempty domain from the Python constructor to gradients. Other format, recipe, TP, SP and CP checks are separate projections. Their Cartesian product is unproved. |
+| Compilation and metadata | Fused real, fake and mixed setup agree on the traced slots. FlashAttention's external fake and autograd implementations require contracts. Unfused uses PyTorch and registered softmax primitives. |
+| Caches and replay | Source checks cover selection, head padding and reentrant recomputation. External inference state, graph plans, RNG replay and CP collectives require child contracts. |
+| Counterexample | The packed split helper needs a stride precondition. Its witness has not been reached through a public backend. |
+| Linear-specific state | DPA has no projection weight, delayed weight-gradient queue, main-grad overwrite protocol or cached quantized weight. The learnable offset has an ordinary parameter gradient. |
+| Open numerical work | Native FP8 attention arithmetic and kernel error bounds remain open. The offset accumulation theorem uses exact addition. |
