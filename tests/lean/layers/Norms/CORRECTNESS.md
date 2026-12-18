@@ -54,3 +54,78 @@ The trusted boundary includes symbolic execution, tensor operations,
 dequantization and casts. CPU offload, other output formats, ONNX,
 multi-operation fusion, Dynamo compilation and finite precision are outside
 this theorem.
+
+## Admission and gradient requests
+
+`NormPublic.valid_iff_python` uses separate projections of the public
+constructor and `forward`. [check_admission.py](check_admission.py)
+replays all 64 constructor combinations and all 256 invocation combinations
+in the projected domain. It checks both public class names and the
+`ops.basic` classes, including deprecated arguments, flag presence,
+meta-device reset, extra arguments, shape and compile guards. The forward
+profile fixes a seven-element normalized axis. Additional setup checks
+cover scalar and dictionary SM margins, both gamma initializations, FP16,
+BF16, FP32 and the legacy sequence-parallel attribute on parameters.
+This attribute requests no collective in either class. The model assumes
+successful allocation and PyTorch parameter replacement on reset.
+
+`tape_correct` proves the fuser's actual context activity, number saved
+and returned gradients for all 32 layer and gradient request masks.
+Eager and registered real and fake traces must agree. Either a trainable
+bias or a trainable weight suffices to activate backward with a frozen
+input. The function can return additional gradients. Under PyTorch's
+masking of unrequested slots, `delivery` and `delivered_derivative` give
+the gradients paired with directions restricted to requested operands.
+`public_correct` combines the projected admission result with the value
+proof under its kernel contracts. The projections assume that the other
+profile axes do not change the extracted branch logic. They do not execute
+the full product of arbitrary Python arguments.
+
+## Mixed precision
+
+[check_precision.py](check_precision.py) executes 5,184 training
+profiles over both operations and both entry points. FP16, BF16 and
+FP32 parameter, input and cotangent dtypes vary independently, with
+autocast off, FP16 or BF16. Input and cotangent storage vary independently.
+It runs contiguous inputs with eager and both registered paths and adds
+a strided eager profile. The cotangent has a noncontiguous source.
+Each projected observation must agree for all remaining choices.
+
+`NormPrecision.computation` proves that output, saved input, context,
+raw input gradient and parameter gradients use the effective autocast
+or parameter dtype. `alias_iff` and `release` distinguish original
+inputs from fresh casts, contiguous copies and decoded tensors. These
+are logical metadata results under the primitive contracts for supported
+dtype conversions. They make no assertion about hardware support for
+every quantized logical dtype or the eventual PyTorch leaf dtype.
+
+`NormPublic.accumulated` gives the final ordinary parameter-gradient
+buffers from arbitrary prior contents under a single additive write
+per delivered gradient. `accumulated_derivative` starts with zeros
+and proves that the paired final buffers give the parameter derivative
+of the summed loss for any finite list of microbatches with fixed
+parameter values, request mask and normalization convention. This
+assumes exact addition by PyTorch without hooks or reordered writes.
+The modules have no delayed weight-gradient queue, fused main-gradient
+write or quantized weight cache.
+
+## Downstream block quantizers
+
+[check_blocks.py](check_blocks.py) follows each normalization's output
+from `fuser_forward` through eager, registered real and registered fake
+paths. It checks 336 profiles for the two operations and both entry
+points, varying training, columnwise usage and seven downstream
+quantizers. The input is a symbolic matrix with FP32 parameters and
+BF16 autocast. The registered paths check flattened payload identity
+and position before the saved tensors.
+
+`NormBlocks.layout_correct` proves the ordered dense buffer shapes,
+strides, dtypes and device against explicit padding formulas. The
+profiles include 1D and 2D float8 blocks, MXFP8 and three NVFP4 amax
+layouts. The MXFP4 probe yields a plain output at this boundary. The
+native side assumes the [Linear block layout contract](../../blocks.py),
+with positive sizes divisible by 128 and no transpose of the outer
+matrix. The fake side runs the quantizers' Python tensor specifications.
+Storage flattening and quantizer metadata construction are fixtures.
+This check excludes numerical values, native support for each profile
+and a downstream consumer's own conversions.
