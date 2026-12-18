@@ -47,8 +47,8 @@ def trace(env, recipe, c, side):
     reset = []
     for op in ops:
 
-        def update(*, recipe, fn=op.reset_recipe_state):
-            reset.append(recipe)
+        def update(*, recipe, child=op, fn=op.reset_recipe_state):
+            reset.append((child, recipe))
             fn(recipe=recipe)
 
         op.reset_recipe_state = update
@@ -57,7 +57,11 @@ def trace(env, recipe, c, side):
         env.update(payloads=[], fake=side == "fake", active=current)
         fn, ctx = context(env, active, side != "eager")
         x = Plain((Dim("d.s"), Dim("d.k"), Dim("d.n")), F).requires_grad_(bool(c["inp"]))
+        previous = len(reset)
         y = fuser(x)
+        if len(reset) != previous:
+            assert [child for child, _ in reset[previous:]] == ops
+            assert all(recipe is current for _, recipe in reset[previous:])
         assert y.shape == x.shape and y.dtype == F
         fw, bw = fuser._forward_ops, fuser._backward_ops
         assert all(plan == [(ops[0], [0]), (ops[1], [1])] for plan in (fw, bw))
@@ -93,7 +97,6 @@ def trace(env, recipe, c, side):
     ]:
         plan, actual = execute(enabled, fmt)
         assert reused(plan, expected) and actual == record
-    assert len(reset) % 2 == 0
     return tuple(
         str(x).lower() for x in (*new, reused(a, b), len(fuser._fused_ops_cache), len(reset) // 2)
     )
