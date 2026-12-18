@@ -3,6 +3,46 @@
 
 # TransformerLayer and DropPath correctness
 
+## Public inputs and child composition
+
+`check_children.py` executes the checkout's TransformerLayer constructor
+and forward, including public LayerNormMLP construction, dispatch and
+tuple unpacking. It assumes well-formed attention outputs and stubs the
+MLP operator at its dispatch boundary. These are separate finite products.
+
+| Theorem | Cases | Checks |
+|---|---:|---|
+| `Public.constructor` | 128 | Layer type, parallel restrictions, fused QKV requirement for accumulation |
+| `Public.call` | 1,024 | Sequence splitting, invalid mask types and boolean padding masks for self and cross attention |
+| `Public.routing` | 4,096 | Child normalization, QKV interleaving, bias, residuals, activation, gamma and microbatch flags |
+| `Public.communication` | 256 | Effective MLP overlap flags against the separate LayerNormMLP constructor proof |
+
+The parent sees an 8 × 2 × 64 hidden tensor, four heads and FFN size 128.
+The binding to the MLP child uses 16 flattened tokens and BF16 parameters.
+The mask check uses causal self attention and unmasked cross attention as
+controls. It exercises the Python guards even for an encoder with no cross
+attention. The routing product maps every parallel request to a legal
+encoder with no post or final normalization, so 2,304 configurations are
+distinct. Checkpoint forwarding to each attention call and the encoder
+argument are checked during extraction. The overlap product assumes
+initialized BF16 Userbuffers, one or two ranks and no cuBLASMp. These
+are parent dispatch checks under child contracts. They do not model mask
+contents, full child admission, THD packing, communication or AMP.
+
+`Public.children` evaluates the extracted graph with both attention
+stages implemented by the [MHA and DPA composition](../../Composition.lean)
+and the MLP stage by [LayerNormMLP](../NormMLP/NormMLP.lean). It uses the
+observed MLP normalization, ReLU or SwiGLU, centered gamma and optional
+residual policy. The proof expands the FC1 and FC2 matrix products,
+including broadcast output bias, for arbitrary real matrices and the
+admitted layouts. Unread fields in a fixed-size stage record use the
+reference bias or normalization as defaults. The missing FC2 bias gradient
+does not affect these forward fields. The theorem assumes the attention
+projection and backend contracts, GEMM contracts, exact addition,
+compatible child dimensions and common final normalization. It connects
+the idealized forward semantics. Each extraction's dtype, shape and
+training assumptions still apply separately.
+
 ## Reverse mode
 
 `Reverse.transformer_backward` runs the [extracted Python graph](README.md)
