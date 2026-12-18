@@ -62,7 +62,7 @@ class Tensor:
         return self.unbind(axis)[index]
 
     def reshape(self, *shape):
-        assert self.shape == (Dim("d.h"),) and shape == (1, -1, 1, 1)
+        assert self.ndim == 1 and shape == (1, -1, 1, 1)
         return Tensor((1, *self.shape, 1, 1), self.dtype, self.device, self.term)
 
     def numel(self):
@@ -260,8 +260,8 @@ def metadata(t):
     return f"(some ⟨{shape}, {strides}, {t.dtype}, d.device⟩)"
 
 
-def inputs(fmt, packing):
-    sq, sk, h, hg, tq, tk, dk, dv = (
+def inputs(fmt, packing, dims=None):
+    sq, sk, h, hg, tq, tk, dk, dv = dims or (
         Dim("d." + n) for n in ("sq", "sk", "h", "hg", "tq", "tk", "dk", "dv")
     )
     if packing.startswith("qkv"):
@@ -303,9 +303,9 @@ def slot(t):
     return "0" if t is None else t.term
 
 
-def run(env, fmt, packing, flags, mode):
+def run(env, fmt, packing, flags, mode, *, dims=None, build=None):
     c = NS(**flags)
-    qkv, kw, layout, (hg, dk, dv) = inputs(fmt, packing)
+    qkv, kw, layout, (hg, dk, dv) = inputs(fmt, packing, dims)
     env["QKVLayouts"] = (layout,)
     env["uses_ragged_attention_graph"] = lambda _: bool(c.ragged)
     layer = NS(
@@ -328,7 +328,7 @@ def run(env, fmt, packing, flags, mode):
         core_attention_bias_type="post_scale_bias" if c.bias else "no_bias",
         core_attention_bias=(
             Tensor(
-                (1, Dim("d.h"), kw["max_seqlen_q"], kw["max_seqlen_kv"]),
+                (1, dims[2] if dims else Dim("d.h"), kw["max_seqlen_q"], kw["max_seqlen_kv"]),
                 "d.dtype",
                 DEVICE,
                 "x.bias",
@@ -338,16 +338,20 @@ def run(env, fmt, packing, flags, mode):
         ),
     )
     env["_attention_backends"] = dict(backend_selection_requires_update=True, attention_params=None)
-    owner = env["owner"]
-    vars(owner).update(
-        vars(layer),
-        cp_group=None,
-        fused_attention=partial(env["forward"], layer),
-        num_gqa_groups_per_partition=hg,
-        hidden_size_per_attention_head_k=dk,
-        hidden_size_per_attention_head_v=dv,
-        softmax_offset=Tensor((Dim("d.h"),), ".fp32", DEVICE, "x.offset") if c.offset else None,
-    )
+    env["torch"].compiler.is_compiling = lambda: mode not in ("eager", "checkpoint")
+    if build is None:
+        owner = env["owner"]
+        vars(owner).update(
+            vars(layer),
+            cp_group=None,
+            fused_attention=partial(env["forward"], layer),
+            num_gqa_groups_per_partition=hg,
+            hidden_size_per_attention_head_k=dk,
+            hidden_size_per_attention_head_v=dv,
+            softmax_offset=Tensor((Dim("d.h"),), ".fp32", DEVICE, "x.offset") if c.offset else None,
+        )
+    else:
+        owner = build(layer, qkv, kw)
     observations = []
     terms = []
     gradients = []
@@ -376,7 +380,6 @@ def run(env, fmt, packing, flags, mode):
             ts["stats"].term = "stats"
 
     env["execute"] = execute
-    env["torch"].compiler.is_compiling = lambda: mode not in ("eager", "checkpoint")
 
     def materialize(t):
         return t.create_tensor() if isinstance(t, env["TensorSpec"]) else t
@@ -501,6 +504,21 @@ def checkpoint(env, owner, qkv, kw, calls):
     ]
 
 
+def value_definition(name, mode, terms, profile="Flags"):
+    args, *rest = map(render, terms)
+    replay = ""
+    if mode == "checkpoint":
+        replay = f"\n  let original := y\n  let y := o.run {rest.pop(0)}"
+    saved, out, dy, value, *grad = rest
+    return (
+        f"\ndef {name} {{T : Type}} [Zero T] (o : Native T) (c : {profile}) (x : Args T) (g : T) :"
+        f" Result T :=\n  let y := o.run {args}{replay}\n  let z := o.pull {saved} {out} {dy}\n"
+        f"  ⟨{value}, ⟨"
+        + ", ".join(grad)
+        + "⟩⟩"
+    )
+
+
 def emit():
     if not __debug__:
         raise RuntimeError("The extractor requires Python assertions")
@@ -521,18 +539,7 @@ def emit():
         assert len(results) == 1, (mode, results)
         ((terms, checked),) = results.items()
         defs.append(f"\ndef {mode}Layouts : List Layout := [" + ", ".join(checked) + "]")
-        args, *rest = map(render, terms)
-        replay = ""
-        if mode == "checkpoint":
-            replay = f"\n  let original := y\n  let y := o.run {rest.pop(0)}"
-        saved, out, dy, value, *grad = rest
-        defs.append(
-            f"\ndef {mode} {{T : Type}} [Zero T] (o : Native T) (c : Flags) (x : Args T) (g : T) :"
-            f" Result T :=\n  let y := o.run {args}{replay}\n  let z := o.pull {saved} {out} {dy}\n"
-            f"  ⟨{value}, ⟨"
-            + ", ".join(grad)
-            + "⟩⟩"
-        )
+        defs.append(value_definition(mode, mode, terms))
     Path("ExtractedDPACorrectness.lean").write_text("\n".join(defs) + "\n\nend DPAProof\n")
 
 
