@@ -148,8 +148,9 @@ def {label} (op : Kind) (back : Bool) (x : Operand) (ranks : Nat) : Observation 
     return code
 
 
-Path("ExtractedCollectiveOpsCorrectness.lean").write_text(
-    """import Metadata
+if __name__ == "__main__":
+    Path("ExtractedCollectiveOpsCorrectness.lean").write_text(
+        """import Metadata
 import CollectiveOps
 
 namespace CollectiveOps
@@ -171,7 +172,7 @@ structure Observation where
   shares : Bool
   communication : Comm
 """
-    + generate(False)
-    + generate(True)
-    + "\nend CollectiveOps\n"
-)
+        + generate(False)
+        + generate(True)
+        + "\nend CollectiveOps\n"
+    )
