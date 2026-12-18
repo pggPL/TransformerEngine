@@ -103,13 +103,18 @@ def project(role, norm, width, out, kw, saved):
         layer.return_layernorm_output_gathered = kw.get("return_layernorm_output_gathered", False)
         layer.fwd_ln_sm_margin = layer.bwd_ln_sm_margin = layer.inf_ln_sm_margin = 0
 
+    activations = []
+
     def gemm(lhs, rhs, *, layout="TN", **opts):
         assert opts.get("bias") is None and opts.get("out") is None and opts["out_dtype"] == B
         if layout == "NT":
             assert lhs.shape[0] == rhs.shape[0] and (rhs.shape[1], lhs.shape[1]) == w.shape
-            result = Value(w.shape, f"({role}Grad {lhs.term} {rhs.term})")
+            assert activations == [lhs.term] and not opts.get("accumulate")
+            result = Value(w.shape, f"(v.{role} {rhs.term})")
         else:
             assert lhs is w and layout in ("TN", "NN")
+            if layout == "TN":
+                activations.append(rhs.term)
             src, dst = w.shape if layout == "NN" else w.shape[::-1]
             assert rhs.shape[1] == src
             op = role + "Back" if layout == "NN" else role
@@ -137,10 +142,12 @@ def project(role, norm, width, out, kw, saved):
             if norm:
                 dx, dw, db, grad, _, _ = fn.backward(ctx, g, extra, None, None)
                 assert dw.shape == db.shape == (H,)
+                saved["gamma"], saved["beta"] = dw, db
             else:
                 assert extra is None
                 grad, dx, _, _ = fn.backward(ctx, g, None, None)
             assert grad.shape == w.shape and dx.shape == x.shape
+            saved[role + "Weight"] = grad
             return dx
 
         saved[role] = (x, y, backward)
@@ -176,8 +183,13 @@ def trace(bits, p, groups, interleave):
 
     def norm_back(g, x, mu, inv, w, *args):
         assert x.shape == g.shape and mu.term == "mean" and inv.term == "inv"
+        assert x.term == "a.x" and w.term == "gamma"
         saved["dn"] = g
-        return Value(x.shape, f"(k.normBack {g.term})"), Value(w.shape, "dg"), Value(w.shape, "db")
+        return (
+            Value(x.shape, f"(k.normBack {g.term})"),
+            Value(w.shape, f"(v.gamma {g.term})"),
+            Value(w.shape, f"(v.beta {g.term})"),
+        )
 
     env["tex"].layernorm_fwd = norm
     env["tex"].rmsnorm_fwd = None
@@ -284,6 +296,9 @@ def trace(bits, p, groups, interleave):
         option(saved.get("dn")),
         *map(shape, tensors),
         *(f"(some {t.shape[0].code})" if t else "none" for t in internal),
+        saved["rowWeight"].term,
+        saved["firstWeight"].term,
+        *(option(saved.get(name)) for name in ("kvWeight", "gamma", "beta")),
     )
 
 
@@ -301,7 +316,11 @@ def observed {{X : Type}} [Add X] (n : Net X) (k : Local X) (c : Mode) (a : Inpu
   ⟨{", ".join(body[:5])}⟩
 
 def dimensions (c : Mode) (d : Dims) : Sizes :=
-  ⟨[{", ".join(body[5:10])}], [{", ".join(body[10:])}]⟩
+  ⟨[{", ".join(body[5:10])}], [{", ".join(body[10:13])}]⟩
+
+def gradients {{X : Type}} [Add X] (n : Net X) (k : Local X) (v : Pull X) (c : Mode)
+    (a : Inputs X) : Gradients X :=
+  ⟨{", ".join(body[13:])}⟩
 
 end MHAParallel
 """
@@ -357,6 +376,20 @@ structure Result (X : Type) where
   dx : X
   de : Option X
   dn : Option X
+
+structure Pull (X : Type) where
+  row : X → X
+  first : X → X
+  kv : X → X
+  gamma : X → X
+  beta : X → X
+
+structure Gradients (X : Type) where
+  row : X
+  first : X
+  kv : Option X
+  gamma : Option X
+  beta : Option X
 """
 
 
