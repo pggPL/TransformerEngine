@@ -69,3 +69,46 @@ between two basic operations. An index targeting the second occurrence
 of a reused operation routes its kwargs to the first occurrence because
 resolution uses object identity. The comparison uses the position of
 the requested index. It does not assert how the child handles the kwargs.
+
+## Multiple active graphs
+
+[check_graphs.py](check_graphs.py) executes Sequential with a
+`MakeExtraOutput` followed by either `AddExtraInput` or Identity.
+It extracts cache transitions for all current and cached choices and
+executes both basic operators' forward and backward methods using a
+local fuser contract. [SequentialGraphs.lean](SequentialGraphs.lean)
+proves that the value and optional gradients match the current
+children iff the active cache selects the current child. `snapshot`
+and `preserved` show that previous calls retain their operand and
+operation snapshots through any subsequent sequence of calls, writes,
+resets and edits. `any_order` and `adjoint` establish accumulation
+independence and the pairing law for the graphs actually executed.
+
+`two_graphs` checks a CPU example. With x = 1 and extra = 2 the
+first forward returns (3, 1). Replace the second child by Identity,
+update extra to 5 under `no_grad`, run again, and replace the second
+child by `AddExtraInput` through indexing before either backward.
+Use incoming gradients (2, 3) on the second graph and (1, 4) on the
+first. The table gives the results for two ways of installing Identity.
+
+| First replacement | Second output | Accumulated dx | Accumulated extra gradient |
+|---|---|---|---|
+| `set_submodule` | (6, 1) | 10 | 3 |
+| Index assignment | (1, 1) | 10 | 1 |
+
+This projection models exact integer arithmetic per coordinate. It
+assumes default out-of-place operators, separate operands, no fusion
+rewrite, ordinary PyTorch snapshots and gradient addition. The gradient
+is with respect to the same extra leaf through a sequence of additive
+updates made outside autograd. No operator here saves that leaf for
+use in backward. This does not justify mutating tensors needed by
+value-dependent derivatives.
+
+## Comparison with Linear
+
+| Obligation | Result and boundary |
+|---|---|
+| Admission, values and gradients | Grouping, side arity, calls and reverse composition are checked for arbitrary list lengths under child contracts. Keyword resolution uses finite profiles. |
+| Real and fake | Sequential has no separate fake operator. Agreement of arbitrary group compositions follows from agreement on child outputs, saves and gradients. |
+| Caches and runs | Named replacement is a counterexample. Snapshot stability, gradient accumulation and order are checked for the two-child family above. Shared parameters, hooks and arbitrary in-place updates require more contracts. |
+| Linear-specific state | Children own parameter updates, recipes, delayed queues, TP/SP collectives, checkpointing and numerical error. Sequential owns the grouping cache. |
