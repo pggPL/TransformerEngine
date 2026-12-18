@@ -150,6 +150,76 @@ The [FSDP2 reproducer](../NormLinear/CORRECTNESS.md) uses public
 `fully_shard` and includes LayerNormMLP. After a runtime fix, check
 successful recovery of both cast weights and retain the metadata control.
 
+## Manual FSDP and activation shapes
+
+`check_manual.py` executes `prepare_te_modules_for_fsdp` for a nested
+wrapper, the public constructor and eager module, the [shared scatter
+helpers](../NormLinear/check_manual.py) and the start of backward.
+The first saved activation reaches either the FC2 weight-gradient GEMM
+or the activation derivative. The trace stops at this boundary. In this
+checkout the gather in `_layernorm_mlp_backward_impl` is commented out.
+
+`Manual.shapes` covers 256 BF16 training profiles. The flags select
+manual sharding, one or two ranks, checkpointing, trainability of each
+weight, a returned norm, LayerNorm or RMSNorm and ReLU or SwiGLU. The
+group and wrapper traversal come from a mock FSDP state registry.
+Tensor splitting uses the source rank-zero chunk and preserves aliases
+when replacing tensor data. The numerical kernels follow the same shape
+contracts as the other BF16 tests. Inputs are 16 by 16, FFN width 16,
+with bias off and no other parallelism. The norm parameters are frozen
+exactly when both FC weights are frozen. The profile assumes that the
+wrapper accepts the chosen combination of trainable weights. Real
+wrappers can restrict mixed trainability.
+
+* `returned_iff` shows when the requested normalization output loses
+  its two-dimensional shape. This requires manual sharding, no
+  checkpoint and a trainable FC1. The forward scatter changes data
+  shared with the returned tensor.
+* `operand_iff` shows that every manually sharded profile without
+  checkpointing sends a flat chunk to the first saved-activation consumer,
+  even when no norm is returned. Both failures also occur on one rank.
+
+A single-rank reproducer on an RTX 5880 Ada uses the nested wrapper to
+exercise submodule registration. On this PyTorch version wrapping the
+TE layer as a direct root raises a separate FSDP state lookup error.
+
+```python
+import tempfile
+import torch
+import torch.distributed as dist
+import transformer_engine.pytorch as te
+from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+from transformer_engine.pytorch.distributed import FullyShardedDataParallel as TEFSDP
+
+with tempfile.TemporaryDirectory() as tmp:
+    dist.init_process_group("nccl", init_method="file://" + tmp + "/pg", rank=0, world_size=1)
+    try:
+        for aux in (True, False):
+            m = te.LayerNormMLP(
+                16, 16, activation="relu", bias=False, params_dtype=torch.bfloat16,
+                return_layernorm_output=aux,
+            )
+            root = TEFSDP(torch.nn.Sequential(FSDP(m, device_id=0)), device_id=0)
+            x = torch.zeros(16, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+            if aux:
+                y, z = root(x)
+                print(y.shape, z.shape)
+            else:
+                root(x).sum().backward()
+    finally:
+        dist.destroy_process_group()
+```
+
+The two output shapes were `(16, 16)` and `(256,)`. The second case
+raised a GEMM dimension error on `(1, 256)` and `(16, 16)`. With
+`checkpoint=True` or with PyTorch FSDP as the outer wrapper, both
+outputs and the input gradient had shape `(16, 16)`. With
+`m.requires_grad_(False)` and the input still trainable, the normalization
+shape was correct but `y.sum().backward()` failed at the ReLU derivative
+with “Shapes of both inputs must match.” Both controls succeeded again.
+After fixing both paths, require the original output shape and full-size
+operands.
+
 ## Checkpoint replay and delayed scaling
 
 `check_checkpoint.py` executes the public eager forward, autograd entry
@@ -324,6 +394,34 @@ operands at the GEMM boundary. The theorem assumes the same order of
 writes, no later overwrite and local bounds at the actual accumulators.
 It neither estimates native kernel error nor bounds error propagated
 through the rest of the model.
+
+## Derivative across microbatches
+
+`check_batch.py` traces two inputs and output cotangents with distinct
+symbols, sharing both weights, their `main_grad` buffers and a delayed
+store. It compares collecting after each submission to collecting twice
+at the end. Eight traces cover both orders, ReLU and SwiGLU, and
+`False` and `None` on continuation. The first call uses `True`.
+`Accumulation.payloads` relates the captured NT products and accumulation
+flags to the per-call derivatives for the corresponding public plans.
+
+`Accumulation.batch` uses the queue simulation below. For any nonempty
+sequence of submissions and collections with no underflow and no
+remaining jobs, the two final buffers paired with arbitrary weight
+directions give the derivative of the sum of the forward losses. The
+same pair of directions perturbs every microbatch. The `balanced` condition
+checks prefix counts and the final balance. The proof derives successful
+draining from those counts. The first reset discards arbitrary previous
+contents. The proof uses exact products and additions, the activation
+derivative contract and fixed non-weight
+inputs along the curve. Since only the weights vary, the derivative of
+the normalization output is zero. The public specialization uses
+constant parameters between submissions, both FC weights trainable,
+bias off, LayerNorm with returned norm, no checkpoint and no forced
+overwrite. The result is a theorem for the extracted queue operations
+under the FIFO assumptions below. The finite Python runs validate
+the closure operands and schedule choices for both activations, reusing
+the ReLU queue and write contract for SwiGLU.
 
 ## Two-job FIFO and interleaving
 
