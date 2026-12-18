@@ -6,9 +6,11 @@
 
 import ast
 import json
+from itertools import accumulate
 from pathlib import Path
+from types import SimpleNamespace as NS
 
-from abstract import ROOT
+from abstract import ROOT, load
 
 
 def method(file, name, owner=None):
@@ -138,6 +140,37 @@ assert any(
     )
     for n in fwd.body
 )
+
+
+class Offsets(tuple):
+    dtype, device, ndim = "i32", "gpu", 1
+
+    def is_contiguous(self):
+        return True
+
+    def numel(self):
+        return len(self)
+
+    def new_zeros(self, n):
+        return (0,) * n
+
+    def __getitem__(self, key):
+        return Offsets(super().__getitem__(key))
+
+    def __sub__(self, other):
+        return Offsets(a - b for a, b in zip(self, other, strict=True))
+
+    def __floordiv__(self, r):
+        return Offsets(a // r for a in self)
+
+    def cumsum(self, dim, dtype):
+        assert dim == 0 and dtype == self.dtype
+        return tuple(accumulate(self))
+
+
+torch = NS(Tensor=Offsets, int32="i32", cat=lambda parts: parts[0] + parts[1])
+packed = load(dict(torch=torch), "attention/" + file, ["_packed_prefixes"])["_packed_prefixes"]
+assert packed(NS(shape=(3, 512), device="gpu"), Offsets((0, 1, 3)), 2, 2) == ((0, 0, 1), 1, 2)
 Path("ExtractedSparseAdmission.lean").write_text(
     "\n".join(lines + ["", "end Sparse.Admission", ""])
 )
