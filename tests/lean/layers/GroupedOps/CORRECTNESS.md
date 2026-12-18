@@ -35,3 +35,51 @@ logical rowwise data. The result assumes the [local training scope](README.md),
 including uniform trainability in a group, and a single op without fusion
 rewrites. It does not establish FakeTensor support inside native children,
 compiler scheduling, aliasing, or numerical error bounds.
+
+## Public admission and recipe selection
+
+`GroupedOps:Admission` runs both constructors with symbolic integer dimensions,
+meta allocation and a stub base class. It checks 64 concrete grouped parameter
+and hook configurations separately. The admission proofs assume integer
+dimensions, canonicalized types, default environment settings and prepared
+parameters. For BatchedLinear the checks include batch axis, CUDA placement,
+row count, high-precision input, backward override and the MXFP8 divisibility
+constraints. For GroupedLinear they include split alignment, count, availability
+of a fused gradient buffer and rejection of unsupported packed parameters.
+The routing check uses three groups, testing matching and mismatched counts.
+
+`native_iff` characterizes the grouped-tensor path selector for arbitrary
+modeled capabilities, cuBLASLt versions and alignments. It covers plain, custom,
+delayed, current, block-scaled FP8, MXFP8 and NVFP4 recipes, including the NVFP4
+RHT and row-scaling checks. The recipe predicates and hardware queries are
+inputs. Compute capability is encoded as ten times major plus minor with a
+single minor digit. Hardware properties are assumed stable per device. The
+extractor bypasses the LRU cache to check its underlying predicate. Dispatch
+admission does not establish support inside a selected kernel or include every
+initialization and parameter materialization check. Neither op implements TP/SP.
+
+## Deferred weight gradients
+
+`GroupedOps:Delayed` extends the unquantized training checks with 256 executions
+of GroupedLinear, the checkout's WeightGradStore and `backward_dw`. `enqueue`
+leaves the physical buffers untouched while returning non-weight results.
+`pop` checks the single queued job, hook count and normalized result, including
+an existing ordinary gradient. A second pop on the empty queue is idle.
+`delayed_derivative` uses that result in the real derivative. `microbatches`
+proves the total over arbitrary lists of completed per-expert writes, including
+fused BatchedLinear, with optional first overwrite and subsequent additions.
+This assumes FIFO execution, retained operands, no interfering writes and
+hooks that preserve the buffers.
+
+## Batched quantization
+
+`GroupedOps:Quantized` runs 256 BatchedLinear profiles through the Python
+strided GEMM wrapper. Both batch axes use 32 rows per GEMM. The MXFP8 path
+checks the compact rowwise and columnwise operands and the special two-dimensional
+view when the batch axis is second to last. The fallback dequantizes rowwise
+operands. `quantized_correct` characterizes the products, bias reduction and
+gradient writes in terms of arbitrary effective quantizations. `replay_iff`
+proves exactly when saving the original input and requantizing it leaves the
+result unchanged. These profiles start with high-precision weights, assume
+correct native GEMM layout interpretation and make no derivative claim for
+quantization. Grouped recipe selection does not imply a quantized value proof.
