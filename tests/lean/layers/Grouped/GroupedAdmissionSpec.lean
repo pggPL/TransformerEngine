@@ -59,7 +59,7 @@ structure Request (e : Nat) extends Device where
   first : Bool
   overwrite : Bool
   prior : Bool
-  reconstruct : Bool
+  stochastic : Bool
 
 structure Preallocated where
   shape : Bool
