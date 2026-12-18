@@ -97,3 +97,29 @@ buffer. Under cancellative group arithmetic `overwrite_iff` gives equality
 to a fresh write exactly when the old buffer is zero. For example, an
 old value of one and a zero contribution leave one. The MLA signature
 does not expose Linear's explicit overwrite setting.
+
+## Rotary gradient and incoming storage
+
+[check_rotary.py](check_rotary.py) runs the wrapper's backward up to the
+Triton launch. It executes the Python bodies of the Q rotary kernels one
+active lane at a time under a symbolic Triton model. It checks the source
+and destination offsets and the barrier before stores. The two profiles
+use `(s,b,heads,width,rotary) = (64,3,3,128,32)` and
+`(256,1,128,192,64)`. Each covers all rotary pairs at the first and last
+tokens and heads with `BLOCK_H = 1`. The forward Triton kernel supplies a
+reference for the rotation performed inside the fused cuDNN forward.
+
+[MLARotary.lean](MLARotary.lean) proves that the extracted two-component
+backward is the adjoint of that reference under exact arithmetic. This
+uses independent left and right sine and cosine entries. It assumes
+the native forward has this convention and does not model autotuning,
+rounding or hardware synchronization.
+
+For a split rotary suffix with more than one pair, `preserved_iff`
+characterizes when the original gradient survives for every input.
+A dense reshape followed by `contiguous()` can share the caller's storage.
+The kernel writes interleaved results back into its argument. With only
+entry 1 of the suffix nonzero, entry 1 becomes zero for **all** tables
+because its inputs were entries 0 and `rotary / 2`. An independent
+buffer preserves the original gradient. This is a conditional aliasing
+result, assuming in-place stores execute as modeled.
