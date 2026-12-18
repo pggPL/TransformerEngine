@@ -306,7 +306,7 @@ def slot(tensor, x, grad):
     return f"(.plain (dense [{shape}]) .{tensor.dtype} d.device)"
 
 
-def observe(env, op, path, bits, shape, input_dtype):
+def observe(env, op, path, bits, shape, input_dtype, requests=None):
     train = bool(bits["train"])
     compiled = path != "eager"
     custom_fwd = compiled and path != "fallback" and not path.endswith("Bwd")
@@ -316,9 +316,16 @@ def observe(env, op, path, bits, shape, input_dtype):
         op.compile_ops[1] if custom_bwd else None,
     )
     env.update(fake=path.startswith("fake"), payloads=[])
-    function, ctx = context(env, train, compiled, bool(bits.get("amp", False)))
-    x = (Packed if bits["inputQ"] else Plain)(shape, input_dtype).requires_grad_(True)
+    enabled, inp = (train, True) if requests is None else requests
+    function, ctx = context(env, enabled, compiled, bool(bits.get("amp", False)))
+    x = (Packed if bits["inputQ"] else Plain)(shape, input_dtype).requires_grad_(inp)
     y = op.forward(x)
+    if requests is not None:
+        assert train == (enabled and ctx.basic_op_ctxs[0].requires_grad)
+        if enabled:
+            assert ctx.use_custom_ops == (train and custom_bwd)
+        if not compiled:
+            assert y.requires_grad == train
     g = (Packed if bits["gradQ"] else Plain)(shape, y.dtype)
     saved = getattr(ctx, "saved_tensors", ())
     assert len(env["payloads"]) == int(custom_fwd)
