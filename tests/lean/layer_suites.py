@@ -108,31 +108,30 @@ def compile_module(name):
     return result.stdout
 
 
-def check(name):
+def check(name, memory=False):
     start = time.monotonic()
     folder = SUITES / name
+    if memory and name == "Sequential" and not Path("Sequential.olean").exists():
+        check(name)
+    module = name + "Memory" if memory else name
+    script = "memory.py" if memory else "extract.py"
     env = dict(os.environ, PYTHONPATH=str(HERE), PYTHONDONTWRITEBYTECODE="1")
-    subprocess.run([sys.executable, str(folder / "extract.py")], env=env, check=True)
-    spec = name + "Spec"
+    subprocess.run([sys.executable, str(folder / script)], env=env, check=True)
+    spec = module + "Spec"
     if (folder / (spec + ".lean")).exists():
         shutil.copy(folder / (spec + ".lean"), ".")
         compile_module(spec)
-    compile_module("Extracted" + name)
-    shutil.copy(folder / (name + ".lean"), ".")
-    result = compile_module(name)
+    extracted = "Extracted" + module
+    if not memory or Path(extracted + ".lean").exists():
+        compile_module(extracted)
+    shutil.copy(folder / (module + ".lean"), ".")
+    result = compile_module(module)
     if "depends on axioms:" not in result and "does not depend on any axioms" not in result:
-        raise ValueError(f"{name}: add #print axioms for the main theorem")
-    print(f"{name} ({time.monotonic()-start:.2f}s)\n{result}", end="", flush=True)
+        raise ValueError(f"{module}: add #print axioms for the main theorem")
+    print(f"{module} ({time.monotonic()-start:.2f}s)\n{result}", end="", flush=True)
 
 
-def main():
-    if not __debug__:
-        raise RuntimeError("The layer extractors require assertions")
-    start = time.monotonic()
-    names = check_coverage()
-    selected = set(sys.argv[1:]) or names
-    if not selected <= names:
-        raise ValueError(f"Unknown layer suites: {sorted(selected - names)}")
+def prepare_values(selected):
     if not Path("Operator.olean").exists() and any(
         "import Operator" in path.read_text()
         for name in selected
@@ -141,12 +140,51 @@ def main():
         subprocess.run([sys.executable, str(HERE / "extract.py")], check=True)
         for module in ("Decisions", "Policy", "LinearMath", "Queue", "Operator"):
             print(compile_module(module), end="", flush=True)
+
+
+def prepare_memory(selected):
+    print(compile_module("LayerMemory"), end="", flush=True)
+    if {"Linear", "NormLinear"} & selected:
+        shutil.copy(SUITES / "Linear/LinearMemorySupport.lean", ".")
+        print(compile_module("LinearMemorySupport"), end="", flush=True)
+
+
+def check_memory_files(names, selected):
+    if selected == names:
+        folders = {d.parent.name for d in SUITES.glob("*/memory.py")}
+        assert names == folders, f"Update memory suites for {sorted(names ^ folders)}"
+    for name in sorted(selected):
+        for file in ("memory.py", name + "Memory.lean", "MEMORY.md"):
+            path = SUITES / name / file
+            if not path.is_file():
+                raise FileNotFoundError(path)
+
+
+def main():
+    if not __debug__:
+        raise RuntimeError("The layer extractors require assertions")
+    start = time.monotonic()
+    names = check_coverage()
+    memory = sys.argv[1:2] == ["--memory"]
+    if memory:
+        names.add("Linear")
+    selected = set(sys.argv[2:] if memory else sys.argv[1:]) or names
+    if not selected <= names:
+        raise ValueError(f"Unknown layer suites: {sorted(selected - names)}")
+    if memory:
+        check_memory_files(names, selected)
+        prepare_memory(selected)
+    else:
+        prepare_values(selected)
     workers = int(os.environ.get("TE_LEAN_JOBS", "4"))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        list(pool.map(check, sorted(selected)))
-    if {"DPA", "MHA", "Transformer"} <= selected:
+        list(pool.map(lambda name: check(name, memory), sorted(selected)))
+    if not memory and {"DPA", "MHA", "Transformer"} <= selected:
         print(compile_module("Composition"), end="")
-    print(f"Verified {len(selected)} layer suites in {time.monotonic()-start:.2f}s")
+    kind = "memory" if memory else "layer"
+    count = len(selected)
+    noun = "suite" if count == 1 else "suites"
+    print(f"Verified {count} {kind} {noun} in {time.monotonic()-start:.2f}s")
 
 
 if __name__ == "__main__":

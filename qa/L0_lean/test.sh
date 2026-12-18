@@ -8,18 +8,20 @@ set -euo pipefail
 root=${TE_PATH:-$(cd "$(dirname "$0")/../.." && pwd)}
 cd "$root/tests/lean"
 export ELAN_TOOLCHAIN="$(cat lean-toolchain)"
-if [[ -z "${LEAN_PATH:-}" ]]; then
+if [[ -z "${LEAN_PATH:-}" && ${1:-} != --memory ]]; then
     LEAN_PATH=$(lake env printenv LEAN_PATH)
 fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-export LEAN_PATH="$work:$LEAN_PATH"
+export LEAN_PATH="$work${LEAN_PATH:+:$LEAN_PATH}"
 export PYTHONDONTWRITEBYTECODE=1
 cp ./*.lean "$work/"
 src=$PWD
 cd "$work"
-if [[ ${1:-} == --layers ]]; then
-    shift
+if [[ ${1:-} == --layers || ${1:-} == --memory ]]; then
+    if [[ $1 == --layers ]]; then
+        shift
+    fi
     lean --version
     python3 "$src/layer_suites.py" "$@"
     exit 0
@@ -46,3 +48,4 @@ for module in Decisions Metadata ExtractedMeta Compile Policy LinearMath Queue O
     fi
 done
 python3 "$src/layer_suites.py"
+python3 "$src/layer_suites.py" --memory

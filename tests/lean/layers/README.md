@@ -6,6 +6,7 @@
 Each row links to the behavior, assumptions and limits of a check.
 [MultiheadAttention](MHA/README.md) is a short example with a flag table,
 all return forms and a [Lean reference](MHA/MHASpec.lean).
+For forward and backward peak storage see the [memory index](MEMORY.md).
 
 ## Running a check
 
@@ -16,12 +17,14 @@ isolated environment. The extractors execute Python from the checkout.
 bash qa/L0_lean/test.sh --layers MHA
 bash qa/L0_lean/test.sh --layers DPA MHA Transformer
 bash qa/L0_lean/test.sh --layers
+bash qa/L0_lean/test.sh --memory
 bash qa/L0_lean/test.sh
 ```
 
-These run a single suite, the attention composition, all layer suites,
-and the full checks including Linear, respectively. A named suite checks
-its own contract assuming its children. The runner compiles shared Linear
+These run a single suite, the attention composition, all layer value suites,
+all memory suites, and the full checks including Linear, respectively.
+A named suite checks its own contract assuming its children.
+The runner compiles shared Linear
 dependencies only for suites that import them. Set `TE_LEAN_JOBS=1` to
 limit concurrency (default 4). Timings include extraction and compilation.
 `TE_LEAN_CHECK_EXTRACTION=1` also replays all Boolean assignments for
