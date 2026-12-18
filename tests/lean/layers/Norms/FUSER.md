@@ -77,3 +77,23 @@ this sequence of calls under identical effective operand geometry. It
 does not run the PyTorch checkpoint mechanism. Neither operation owns
 a quantizer. The [Quantize counterexample](../Conversions/CORRECTNESS.md)
 shows why reselecting a fuser plan alone cannot imply rebuilt quantizers.
+
+## Internal channel gradients
+
+[check_channels.py](check_channels.py) executes the channel update and
+public gradient merge loops in `_OperationFuserAutogradFunction.backward`
+on symbolic cotangents. It also runs whole fusers with `MakeExtraOutput`
+feeding zero, one, two or five `AddExtraInput` operations with and
+without a public output, in eager and compile fallback. These checks
+use nonmutating operations and validate the captured consumer indices
+and ordered forward and backward expressions.
+
+For a fixed channel, `FuserChannels.fanout` proves that its producer gets
+the public cotangent plus every supplied contribution from consumers
+outside the producer's backward fusion. `missing_iff` distinguishes an
+absent gradient from a supplied zero. `pairing` shows any additive
+pairing distributes over the routed gradient. The proofs apply by
+induction to arbitrary lists of channel contributions in execution
+order. They assume correct endpoint resolution, one visit to each
+relevant input, exact addition, and a fused kernel that handles
+its own internal gradients. They exclude aliasing writes.
