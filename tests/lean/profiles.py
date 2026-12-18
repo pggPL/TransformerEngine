@@ -17,7 +17,7 @@ import blocks
 import collectives as comm
 import public_linear
 import values
-from abstract import B, Tensor, load
+from abstract import B, F, Tensor, load
 from collectives import K, L, M, N, P
 from values import Value, option
 
@@ -134,6 +134,16 @@ def setup():
     return env
 
 
+class AutocastWeight(Value):
+    def __init__(self):
+        super().__init__((N, K), "uncastWeight")
+        self.dtype = F
+
+    def to(self, dtype):
+        assert dtype == B
+        return Value(self.shape, "a.w")
+
+
 def run(
     env,
     recipe,
@@ -161,6 +171,7 @@ def run(
     need_dx=True,
     need_dw=True,
     train_bias=True,
+    autocast=False,
 ):
     fp8 = recipe != "plain"
     c = NS(
@@ -189,7 +200,7 @@ def run(
     )
     comm.buffers(env, c)
     x = Value((L if mode == "colSP" else M, K), "a.x")
-    w = Value((N, K), "a.w")
+    w = AutocastWeight() if autocast else Value((N, K), "a.w")
     b = Value((N,), "a.b") if bias != "absent" else None
     for v in (x, w, b):
         if v is not None:
@@ -337,6 +348,16 @@ def configurations(line):
 
 
 def additional_cases():
+    for compiling in (False, True):
+        yield dict(
+            recipe="plain",
+            mode="single",
+            fsdp="fsdp2",
+            autocast=True,
+            compiling=compiling,
+            bias="absent",
+            need_dw=False,
+        )
     for recipe, mode in itertools.product(RECIPES, MODES):
         yield dict(recipe=recipe, mode=mode, fsdp="manualCached")
 

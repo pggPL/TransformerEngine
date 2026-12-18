@@ -4,6 +4,7 @@
 
 import ParallelProofs
 import CheckedBlocks
+import Admission
 
 namespace ParallelLinear
 open Joint TELinear
@@ -21,8 +22,7 @@ def LinearConfig.cache (c : LinearConfig) := c.quant && c.micro != .off && c.sha
 def LinearConfig.inference (c : LinearConfig) := c.request == .output || c.request == .inference
 def LinearConfig.quantDX (c : LinearConfig) := c.request == .quantDX || c.request == .quantBoth
 def LinearConfig.dx (c : LinearConfig) := c.request == .both || c.request == .dx || c.quantDX
-def LinearConfig.dw (c : LinearConfig) :=
-  c.request == .both || c.request == .dw || c.request == .quantBoth
+def LinearConfig.dw (c : LinearConfig) := c.request.needsWeight
 def LinearConfig.fuse (c : LinearConfig) := c.write != .direct && c.write != .delayed
 def LinearConfig.reset (c : LinearConfig) :=
   c.micro == .first || c.micro == .refresh ||
@@ -163,6 +163,13 @@ theorem linear_correct (ht : TexContracts t) (c : LinearConfig) (valid : ValidCo
     bias_correct ht, cache_correct, chose]
   cases c.bias <;> cases separate <;> cases c.reset <;> cases c.replay <;> rfl
 
+theorem python_linear_correct (ht : TexContracts t) (c : LinearConfig)
+    (scope : ModelScope c) (accepted : PythonAccepts c)
+    (separate : Bool) (a : Data c.mode l m n k) :
+    (∃ b ∈ checkedBlocks, b.covers c) ∧ extracted net q t c separate a = specification net q c a :=
+  linear_correct net q ht c ((valid_iff_python c).mpr ⟨scope, accepted⟩) separate a
+
+#print axioms python_linear_correct
 #print axioms coverage
 #print axioms linear_correct
 end ParallelLinear

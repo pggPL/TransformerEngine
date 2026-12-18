@@ -20,15 +20,18 @@ src=$PWD
 cd "$work"
 python3 "$src/layouts.py"
 python3 "$src/extract.py"
+python3 "$src/admission.py"
 python3 "$src/values.py"
 python3 "$src/metadata.py"
 lean --version
 for module in Decisions Metadata ExtractedMeta Compile Policy LinearMath Queue Operator Runs \
-    Gradient Values ExtractedValues ValueProofs Parallel LinearConfig CheckedBlocks \
+    Gradient Values ExtractedValues ValueProofs Parallel LinearConfig \
+    ExtractedAdmission Admission CheckedBlocks \
     ExtractedParallel ParallelProofs ConfigProofs \
     Minibatch Rounding Complete Contracts ContractProofs; do
     if [[ "$module" == CheckedBlocks ]]; then
         lean -DwarningAsError=true --run ExportConfig.lean > configs.txt
+        python3 "$src/constructor.py"
         python3 "$src/profiles.py"
     fi
     lean -DwarningAsError=true -o "$module.olean" "$module.lean" | tee "$module.log"

@@ -146,13 +146,23 @@ structure Block where
   sharding : Sharding
   axes : Axes
 
+def Request.needsWeight (r : Request) : Bool :=
+  r == .both || r == .dw || r == .quantBoth
+
+def Route.saveOptions (r : Route) (req : List Request) : List (List Request × List Bool) :=
+  if r.recipe == .delayed then
+    let frozen := req.filter (fun q => !q.needsWeight)
+    (req, [false]) :: (if frozen.isEmpty then [] else [(frozen, [true])])
+  else [(req, [false, true])]
+
 def blocks : List Block := do
   let r ← routes
   let p ← r.precisions
   let s ← shards
   let (req, replay) ← [(r.requests p, replays), (r.inference, [.off])]
-  return ⟨r, p, s, ⟨req, r.batches s, r.writes, biases, replay,
-    r.switches, r.switches, returns⟩⟩
+  let (requests, saves) ← r.saveOptions req
+  return ⟨r, p, s, ⟨requests, r.batches s, r.writes, biases, replay,
+    saves, r.switches, returns⟩⟩
 
 def Block.covers (b : Block) (c : LinearConfig) : Prop :=
   b.route = c.toRoute ∧ b.precision = c.precision ∧ b.sharding = c.sharding ∧
@@ -161,5 +171,30 @@ def Block.covers (b : Block) (c : LinearConfig) : Prop :=
   c.compiling ∈ b.axes.compiling ∧ c.extra ∈ b.axes.extra
 
 def ValidConfig (c : LinearConfig) : Prop := ∃ b ∈ blocks, b.covers c
+
+structure CompileFlags where
+  debug : Bool
+  distributed : Bool
+  quantized : Bool
+  manual : Bool
+  hasBias : Bool
+  dx : Bool
+  dw : Bool
+  db : Bool
+  output : Bool
+  grad : Bool
+  offload : Bool
+  store : Bool
+  delay : Bool
+  fuse : Bool
+  fp8 : Bool
+  extra : Bool
+  fp8Grad : Bool
+  quantDX : Bool
+  skip : Bool
+  rs : Bool
+  bulk : Bool
+  mp : Bool
+  unregistered : Bool
 
 end ParallelLinear

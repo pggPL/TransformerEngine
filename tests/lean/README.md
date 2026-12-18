@@ -93,11 +93,41 @@ A block fixes a recipe, parallel mode, communication backend, overlap,
 backward precision and sharding policy. Its remaining axes form a Cartesian
 product. Edit these definitions when changing the supported combinations.
 
-[ExportConfig.lean](ExportConfig.lean) exports all 2,808 blocks.
+[admission.py](admission.py) reads the enclosing Python conditions for the
+rejections in `WeightGradStore.__init__`, `_linear_forward_impl` and
+`_linear_backward_impl`. It also runs recipe initialization and
+`check_recipe_support` for the modeled recipes, overrides and compilation
+modes. This uses standard dataclasses, default environment settings and
+successful device capability checks. A custom recipe stands for a supplied
+quantizer factory. The factory itself is outside the check.
+
+[Admission.lean](Admission.lean) proves `valid_iff_python` for every
+`LinearConfig`, including those omitted by the block generator.
+
+```lean
+ValidConfig c ↔ ModelScope c ∧ PythonAccepts c
+```
+
+`ModelScope` fixes the routes, request and replay combinations, cache
+states and representation of plain precision. `PythonAccepts` checks the
+extracted rules for backward precision, compilation, delayed writes and
+saving the input. For example, DelayedScaling rejects saving the original
+input when backward needs it for the weight gradient. With a frozen weight
+or inference, the flag can be true. `python_linear_correct` applies the
+value proof to any in-scope configuration passing these guards.
+
+[ExportConfig.lean](ExportConfig.lean) exports all 2,964 blocks.
+[constructor.py](constructor.py) runs the checkout's `Linear.__init__` on
+1,296 distinct projections of those blocks, with a stub base class, initialized
+communicators and abstract parameter allocation. It compares the effective
+flags and weight-gradient scheduling with the prepared module and checks
+the public argument names. This is a separate Python check on accepted cases.
 [profiles.py](profiles.py) executes the public entry point on each of the
-18,859,080 configurations with symbolic matrix operands. It checks the number
+19,050,180 configurations with symbolic matrix operands. It checks the number
 of distinct Python argument assignments in each block. It also runs 80
-additional manual FSDP cases to exercise workspace reuse across calls.
+additional manual FSDP cases for workspace reuse and two FSDP2 cases
+with an FP32 weight under BF16 autocast. The latter track which operand
+reaches dgrad. The symbol `a.w` represents the cast weight.
 The default worker limit is the smaller of 24 and the CPU count. Set
 `TE_LEAN_JOBS` to adjust it. Both modes of the QA script run this entire
 product. The optional concrete comparison only affects the separate
@@ -122,7 +152,7 @@ classification and reporting of completed blocks.
 | Sharding and cache | Off, manual FSDP or FSDP2. Microbatch marker absent, first or subsequent. Cached hits and refreshes require a cacheable weight. Identity and hybrid examples use no marker. |
 | Gradients | All input and weight requests, including neither. Bulk overlap uses both gradients when enabled. Bias may be absent, frozen or trainable, applied or returned. Returning the input varies independently. |
 | Weight write | Immediate or delayed, with optional fused accumulation or explicit overwrite. Bulk wgrad excludes delay as required by `WeightGradStore`. |
-| Precision | Regular, high-precision or dequantized backward where modeled. Overrides disable backward overlap. DelayedScaling runs eagerly without saving the original input. |
+| Precision | Regular, high-precision or dequantized backward where modeled. Overrides disable backward overlap. DelayedScaling runs eagerly and allows saving the input only without a weight gradient. |
 | Boundaries | Training includes quantized dgrad and inference includes quantized output for the modeled destination formats. cuBLASMp reduce-scatter and bulk wgrad constrain the destination. Differentiable quantized outputs are outside this model. |
 | Replay | Both checkpoint modes and ordinary training, with and without compilation where supported. Inference has no replay. |
 
@@ -143,9 +173,13 @@ of ranks given collective equations and a bijection of local and global
 rows. `stack_shard` and `shard_stack` prove both round trips.
 
 The domain describes effective flags for the prepared 2D BF16 module.
-Its equivalence to all legal calls of the Python API is unproved. Recipe
-construction, arbitrary factories, synchronization, buffer lifetimes,
-numerical accuracy, RNG restoration and hardware support are assumptions.
+The proof assumes the bindings of Python predicates, including available
+quantizers, effective bulk overlap and live tensors of compatible shapes.
+A new direct rejection in the selected forward or backward bodies needs
+classification. A change inside a called helper may escape extraction.
+Equivalence to every legal Python call, field validation by Pydantic,
+arbitrary factories, synchronization, buffer lifetimes, numerical accuracy,
+RNG restoration and hardware support remain outside the proof.
 The fake and real metadata checks below have a separate domain.
 
 ## Function contracts
@@ -268,6 +302,13 @@ buffer allocation and collectives follow shape contracts. These checks do
 not verify inter-rank synchronization, contents, RNG replay or hardware support.
 
 ## Compilation guards
+
+The generated `Python.early` and `Python.late` translate the predicates in
+`Linear._compile_eager_fallback_reason` and `LinearFwdArgs.compile_unsupported_reason`.
+`early_fallback` and `late_fallback` compare them with independent rules
+for arbitrary Boolean flags. The six quantizer registration tests are
+summarized by whether any nonempty quantizer is unregistered. A fallback
+reason selects eager execution and is separate from call rejection.
 
 `dispatch` in [extract.py](extract.py) runs `Linear.forward` with instrumented
 destinations and the two real guards. Its 65,536 cases vary compilation,
