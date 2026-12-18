@@ -4,13 +4,17 @@
 
 """Factor public TP/SP gradients into the full-gradient tensor terms and observed delivery choices."""
 
+import contextlib
 import itertools
 from pathlib import Path
+from types import SimpleNamespace as NS
 
+from abstract import load
 from layers.Activations.ops_public import BITS, run, table
 from layers.LinearOps.check_parallel import MODES, PATHS, PRECISION, Rows, install, trace
 from layers.LinearOps.correctness import Local, Sharded
 from layers.LinearOps.public import Value, configure, construct, linear_environment, prepare
+from layers.Norms.fuser import context
 from collectives import K, L, M, N, P
 from values import option
 
@@ -27,7 +31,32 @@ def joint_env():
             return use
 
     env["OperationFuser"] = Inspect
+    env.update(
+        AbstractContextManager=contextlib.AbstractContextManager,
+        ContextDecorator=contextlib.ContextDecorator,
+    )
+    env["FP8GlobalStateManager"].quantization_state = NS()
+    load(env, "distributed.py", ["activation_recompute_forward"])
     return env
+
+
+def reentrant(env, layer, x, old, compiling):
+    region = env["activation_recompute_forward"]
+    fuser = env["OperationFuser"]([layer])
+    state = env["FP8GlobalStateManager"].quantization_state
+    state.is_first_fp8_module = True
+    with region(True, False):
+        context(env, False, compiling)
+        first = fuser(x)
+        assert old.term == "old" and not layer.weight.grad_added_to_main_grad
+        assert fuser.first_op_requiring_backward == fuser._num_basic_ops
+    state.is_first_fp8_module = False
+    with region(True, True):
+        fn, ctx = context(env, True, compiling)
+        y = fuser(x)
+        assert y.term == first.term
+        active = fuser.first_op_requiring_backward < fuser._num_basic_ops
+    return NS(y=y, ctx=ctx, fuser=fuser, active=active, backward=lambda g: fn.backward(ctx, g))
 
 
 def probe(env, c, sample):
@@ -56,8 +85,12 @@ def probe(env, c, sample):
         w.main_grad = old
     w.overwrite_main_grad = c.buffer == "replace"
     w.grad_added_to_main_grad = False
-    f = run(env, layer, x, compiling=c.jit)
+    if c.replay:
+        f = reentrant(env, layer, x, old, c.jit)
+    else:
+        f = run(env, layer, x, compiling=c.jit)
     assert f.y.term == sample[0]
+    assert old.term == "old" and not w.grad_added_to_main_grad
     fw = f.fuser.via_custom
     bw = getattr(f.ctx, "use_custom_ops", False)
     gx = gw = gb = None
@@ -116,6 +149,7 @@ def main():
         route=tuple(PATHS),
         mode=tuple(MODES),
         precision=tuple(PRECISION),
+        replay=BITS,
     )
     names = "customF customB rejected hasDX hasDW hasDB aliasMain marked".split()
     output = [(name, "Bool") for name in names] + [("write", "Update")]

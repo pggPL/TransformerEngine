@@ -183,7 +183,7 @@ RNG state, workspace allocation and in-place quantization are contracts.
 | --- | --- |
 | Source checked | Local joint theorem, separate distributed values, derivative, replay plans, FSDP writes and real/fake layouts above. |
 | Inapplicable | No first-microbatch weight cache control, delayed gradient queue, returned input or returned bias option on these APIs. |
-| Counterexamples | Main overwrite with retained grad, FP8-only Userbuffers under a backward override, and caller FP8 row layout on TN-only hardware. |
+| Counterexamples | Main overwrite with retained grad, FP8-only Userbuffers under a backward override, caller FP8 row layout on TN-only hardware and scale changes across calls. |
 | Open dependencies | Real dispatcher, arbitrary chained ops and view aliasing, checkpoint and offload engines, device kernels and collective support. Per-block values require separate row and column rounding contracts. |
 
 The projections are finite over branch choices. Each proof states its
@@ -192,14 +192,19 @@ all combinations of the module Linear configuration space.
 
 ## Joint distributed training
 
-`--correctness LinearOps:Training` runs 3,840 public calls over the full
+`--correctness LinearOps:Training` checks 7,680 configurations over the full
 product of the five parallel modes, three layer variants, four precision
-policies, three independent gradient requests, compilation switch and
-four main-buffer states. The latter distinguish ordinary autograd, fused
-addition, overwrite and a missing buffer. Gradient tracking is enabled,
-the parameters are materialized and input and parameter sources are
-dense BF16. The same collective and deterministic quantizer assumptions
-as in the parallel proof apply.
+policies, three independent gradient requests, compilation switch, direct
+or reentrant execution and four main-buffer states. The latter distinguish
+ordinary autograd, fused addition, overwrite and a missing buffer.
+
+The direct path executes the public layer. The reentrant path executes a
+no-grad forward then a replay through the same fuser. The extractor checks
+equal outputs and no main-buffer writes before backward. Inputs and
+materialized parameters are dense BF16. Both paths assume a stable recipe
+and the collective and deterministic quantizer contracts above. The
+profile excludes Userbuffers, block and delayed recipes, prepacked
+operands, FSDP hooks and hook-driven offload.
 
 The extractor compares every returned tensor term with the matching
 full-gradient trace. It emits the independent dispatch, rejection,
@@ -217,11 +222,16 @@ With a frozen linear prefix and trainable bias, the custom backward
 can still run on the bias alone. `split_passes` gives a column-parallel
 example with high-precision backward.
 
+`JointOps.training_iff` also relates real and fake slots to the gradient
+deliveries whenever custom backward is selected. It uses the same
+parallel mode, layer, precision and gradient requests, with no AMP,
+non-TN support and the shape assumptions of the metadata proof.
+
 ## Current-scaling recipe changes
 
 `--correctness LinearOps:Refresh` executes two forward/backward pairs on
 the same layer. It records the input, weight and gradient settings at the
-quantization calls. The 768 configurations cover BasicLinear and
+quantization calls. The 1,536 configurations cover BasicLinear and
 ops.Linear, optional bias, standalone or persistent fusers, compilation
 selection, power-of-two scaling and HYBRID or E4M3 formats. The second
 pass can request high-precision backward. The model uses the actual
@@ -236,3 +246,12 @@ sends the second gradient to an E5M2 quantizer. Standalone calls refresh
 the power-of-two flag. Reusing the fuser can also keep that flag stale.
 An intervening pass with FP8 disabled or switching to high-precision
 backward restores agreement on the settings used in this projection.
+
+`changed_iff` also checks an outstanding backward. The second forward
+and backward can run before the first backward. A standalone BasicLinear
+first requesting ordinary scales, then power-of-two scales, can use
+power-of-two scales in the first backward as well. The gradient quantizer
+in the saved context shares mutable settings with the layer. The probes
+execute both backwards outside FP8 autocast. For the sequential ordering
+they also check agreement with running backward inside the corresponding
+region. `both_iff` combines the requirements on both invocations.

@@ -3,6 +3,7 @@
 -- See LICENSE for license information.
 
 import LinearOpsParallel
+import LinearOpsCorrectness
 import ExtractedLinearOpsTraining
 
 namespace JointOps
@@ -22,7 +23,7 @@ theorem dispatch (c : Call) :
     simp [customF, customB, h, r, supported, active] <;> grind
 
 theorem split_passes :
-    let c : Call := ⟨true, false, false, .add, true, .biased, .column, .high⟩
+    let c : Call := ⟨true, false, false, .add, true, .biased, .column, .high, false⟩
     customF c = false ∧ customB c = true := ⟨rfl, rfl⟩
 
 theorem delivery (c : Call) :
@@ -71,10 +72,51 @@ def target (net : Network l m n k) (q : Quant n k) (c : Call)
    if c.dx || c.dw || c.db then r.bias else none,
    if fused then (if c.buffer = .replace then r.dw else a.old + r.dw) else a.old, fused, false⟩
 
+def compute (c : Call) : LinearOpsMeta.Config where
+  activation := .bf16
+  mode := match c.mode with
+    | .single => .local
+    | .column => .column
+    | .row => .row
+    | .colSP => .colSP
+    | .rowSP => .rowSP
+  route := match c.route with
+    | .basic => .basic
+    | .linear => .linear
+    | .biased => .fusion
+  recipe := match c.precision with
+    | .plain => .plain
+    | .normal => .current
+    | .high => .high
+    | .dequant => .restore
+  grad := if c.dw then (if c.dx then .both else .weight)
+    else if c.dx then .input else if c.db && decide (c.route = .biased) then .bias else .disabled
+  amp := false
+  nonTN := true
+
+def consistent (c : Call) (d : LinearMeta.Dims) : Prop :=
+  let slots := LinearOpsMeta.fake (compute c) d
+  LinearOpsMeta.real (compute c) d = slots ∧
+    (customB c →
+      LinearOpsMeta.present slots.dx = hasDX c ∧
+      LinearOpsMeta.present slots.dw = hasDW c ∧
+      LinearOpsMeta.present slots.db = hasDB c)
+
+private theorem metadata (c : Call) (d : LinearMeta.Dims) : consistent c d := by
+  refine ⟨LinearOpsMeta.metadata _ _, fun custom => ?_⟩
+  obtain ⟨_, _, need, dest⟩ := (dispatch c).2.mp custom
+  obtain ⟨x, w, b⟩ := LinearOpsMeta.deliveries (compute c) d
+  rw [x, w, b]
+  obtain ⟨fail, dx, dw, db, _⟩ := delivery c
+  cases r : c.route <;> cases gx : c.dx <;> cases gw : c.dw <;>
+    simp [compute, r, gx, gw, LinearOpsMeta.linearBackward, LinearOpsMeta.weightBackward,
+      LinearOpsMeta.biasBackward, active] at need dest dx dw db fail ⊢ <;> grind
+
 theorem training_iff {t : Tex n k} (ht : TexContracts t) (net : Network l m n k)
     (q : Quant n k) (c : Call) (a : Data c.mode l m n k) :
-    observed t net q c a = some (target net q c a) ↔
+    observed t net q c a = some (target net q c a) ∧ (∀ d, consistent c d) ↔
       (c.dw → c.buffer = .off ∨ c.buffer = .add) := by
+  rw [and_iff_left (metadata c)]
   unfold observed
   rw [distributed ht]
   cases b : c.buffer <;> cases w : c.dw <;>
