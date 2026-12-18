@@ -1,0 +1,45 @@
+<!-- Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- See LICENSE for license information. -->
+
+# GroupedLinear
+
+`extract.py` executes the checkout's PyTorch `GroupedLinear` constructor,
+public forward, custom autograd forward and backward, and `backward_dw()`.
+It loads the actual split helper and weight queue. The symbolic buffers
+record expression trees for the observed results and parameter writes.
+The generated `ExtractedGrouped.lean` contains one conditional expression
+per result field.
+
+- `TEGrouped.cut_cat` proves that slicing by cumulative row counts recovers
+  each of three concatenated batches, including empty batches.
+- `TEGrouped.grouped_correct` proves agreement with three independent
+  affine maps, their input adjoints, weight outer-product sums and bias
+  sums. It checks output order, returned biases, autograd slots, queue
+  depth and weight buffers after one drain.
+- `TEGrouped.weight_delivery` combines the autograd slots with stored
+  gradients and proves the same update for immediate and delayed weights.
+  Fused updates respect first-microbatch and overwrite flags.
+  `TEGrouped.bias_delivery` includes the cotangent of a separately returned bias.
+
+## Scope
+
+6,144 executions cover the split and GroupedTensor paths, separate or packed
+weights and biases, absent or returned bias, input and weight gradient flags,
+gradient delay, fusion, overwrite, previous gradients, first microbatch
+(`True`, `False`, `None`) and saving the original input. The extractor checks
+that packing and non-first microbatch variants agree after unpacking, leaving
+2,048 profiles. It checks returned bias identity, offset strides and that
+delayed gradients leave buffers untouched before the drain.
+
+Lean quantifies over row values and three arbitrary lengths with matching
+cotangent lengths. Python control flow is sampled at splits `[128, 0, 256]`,
+input width 128 and output width 256. The bridge to other lengths assumes the
+same control flow. Each run uses eager, grad-enabled BF16, uniform weight
+flags and a direct backward call, even when autograd would skip it.
+
+`Contract` assumes per-expert GEMMs and reductions implement the specified
+row operations. The extraction, tensor views and packing, saved-state
+round trip, hardware support and ordinary autograd accumulation are trusted.
+The proof does not establish floating-point accuracy, differentiate the
+row primitives, or cover quantized, distributed, offloaded or debug execution,
+preallocated buffers, hooks or multiple outstanding backward calls.
