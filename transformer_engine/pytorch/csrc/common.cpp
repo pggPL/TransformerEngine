@@ -48,20 +48,6 @@ std::vector<size_t> getTensorShape(const at::Tensor& t) {
   return shape;
 }
 
-NVTEShape convertTorchShape(const c10::IntArrayRef torch_shape) {
-  NVTEShape ret;
-  ret.ndim = torch_shape.size();
-  constexpr int max_dimensions = sizeof(ret.data) / sizeof(size_t);
-  NVTE_CHECK(ret.ndim < max_dimensions,
-             "Torch tensor has too many dimensions. Max supported: ", max_dimensions, " and got ",
-             ret.ndim, ".");
-  for (size_t i = 0; i < ret.ndim; ++i) {
-    const auto& v = torch_shape[i];
-    ret.data[i] = static_cast<size_t>(v);
-  }
-  return ret;
-}
-
 std::unique_ptr<Quantizer> convert_quantizer(py::handle quantizer) {
   init_extension();
   if (quantizer.is_none()) {
@@ -84,31 +70,6 @@ transformer_engine::DType getTransformerEngineFP8Type(bool e4m3_if_hybrid,
     return transformer_engine::DType::kFloat8E4M3;
   }
   return transformer_engine::DType::kFloat8E5M2;
-}
-
-pybind11::object MakePythonDType(transformer_engine::DType dtype) {
-  constexpr size_t num_dtypes = static_cast<size_t>(transformer_engine::DType::kNumTypes);
-  const size_t idx = static_cast<size_t>(dtype);
-  NVTE_CHECK(idx < num_dtypes, "Invalid DType (", idx, ").");
-
-  // Cache one ``transformer_engine.pytorch.DType`` member per value, built once in a
-  // thread-safe C++11 "magic static" initializer.
-  static const std::array<pybind11::object, num_dtypes> cache = [] {
-    pybind11::object dtype_cls =
-        pybind11::module_::import("transformer_engine.pytorch").attr("DType");
-    std::array<pybind11::object, num_dtypes> members;
-    for (pybind11::handle member : dtype_cls) {
-      const size_t value = member.attr("value").cast<size_t>();
-      if (value < num_dtypes) {
-        members[value] = pybind11::reinterpret_borrow<pybind11::object>(member);
-      }
-    }
-    return members;
-  }();
-  const pybind11::object& member = cache[idx];
-  NVTE_CHECK(static_cast<bool>(member), "No transformer_engine.pytorch.DType member for DType (",
-             idx, "); the Python DType enum is out of sync with the C++ enum.");
-  return member;
 }
 
 TensorWrapper makeTransformerEngineTensor(py::handle tensor, py::handle quantizer) {
@@ -154,15 +115,6 @@ transformer_engine::TensorWrapper makeTransformerEngineTensor(
 transformer_engine::TensorWrapper makeTransformerEngineTensor(
     void* data_ptr, const std::vector<size_t>& shape, const transformer_engine::DType type) {
   return transformer_engine::TensorWrapper(data_ptr, shape, type);
-}
-
-transformer_engine::TensorWrapper makeTransformerEngineTensor(at::Tensor tensor) {
-  transformer_engine::DType dtype = GetTransformerEngineDType(tensor.scalar_type());
-  std::vector<size_t> shape;
-  for (auto s : tensor.sizes()) {
-    shape.push_back(s);
-  }
-  return makeTransformerEngineTensor(tensor.data_ptr(), shape, dtype);
 }
 
 std::tuple<std::vector<transformer_engine::TensorWrapper>, std::vector<std::vector<NVTETensor>>,
