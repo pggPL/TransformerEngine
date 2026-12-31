@@ -1114,7 +1114,9 @@ class LayerNormMLP(TransformerEngineBase):
         is_act_implemented = normalized_acts in (gated_act_pool + act_pool)
 
         use_fused_layernorm_mlp = (
-            fuse_layernorm and is_act_implemented and self.intermediate_dropout_rate == 0.0
+            fuse_layernorm
+            and is_act_implemented
+            and (self.intermediate_dropout_rate == 0.0 or deterministic)
         )
         # LayerNorm
         if self.enable_layernorm:

@@ -352,7 +352,7 @@ def grouped_dense(
         group_sizes: 1D array of shape (G,) specifying the size of each group
         contracting_dims: Tuple of sequences specifying which dimensions to contract
                           (currently only supports ((1,), (1,)))
-        bias: Bias tensor of shape (G, N), cast to the output dtype for unquantized GEMM.
+        bias: Bias tensor of shape (G, N). Unquantized GEMM adds mixed-dtype bias in FP32.
             Its gradient is reduced in FP32 before conversion to the original bias dtype.
         precision: JAX precision for the GEMM operation
         preferred_element_type: Preferred data type for the output tensor
@@ -422,9 +422,11 @@ def _grouped_dense_fwd_rule(
     kernel_fsdp_info,
 ):
     bias_meta = jnp.empty(0, dtype=bias.dtype) if bias is not None else None
-    # The unquantized cuBLASLt epilogue requires the output and bias dtypes to match.
-    if bias is not None and quantizer_set == noop_quantizer_set:
-        bias = bias.astype(preferred_element_type or x.dtype)
+    output_dtype = preferred_element_type or x.dtype
+    # cuBLASLt requires matching bias and output types. Round after the epilogue.
+    if bias is not None and bias.dtype != output_dtype and quantizer_set == noop_quantizer_set:
+        bias = bias.astype(jnp.float32)
+        preferred_element_type = jnp.float32
 
     kernel_fsdp_mesh_axis, kernel_fsdp_axis_idx = kernel_fsdp_info
     kernel_fsdp_enabled = kernel_fsdp_mesh_axis is not None
@@ -494,7 +496,7 @@ def _grouped_dense_fwd_rule(
         flatten_axis_k,
         jnp.empty(0, dtype=x.dtype),
     )
-    return output, ctx
+    return output.astype(output_dtype), ctx
 
 
 def _grouped_dense_bwd_rule(
@@ -528,16 +530,20 @@ def _grouped_dense_bwd_rule(
         dim for dim in range(1, len(kernel_shape)) if dim not in fwd_k_contracting_dims
     )
 
-    # Keep wide cotangents through both unquantized contractions.
     gemm_grad = grad
-    if grad.dtype != input_meta.dtype:
-        if grad.dtype == jnp.float32 and quantizer_set == noop_quantizer_set:
+    if grad.dtype != input_meta.dtype and quantizer_set == noop_quantizer_set:
+        if grad.dtype == jnp.float32:
             ctx_x = replace(ctx_x, data=ctx_x.data.astype(grad.dtype))
             ctx_kernel = replace(ctx_kernel, data=ctx_kernel.data.astype(grad.dtype))
         else:
             gemm_grad = grad.astype(input_meta.dtype)
+    # Quantize the original cotangent directly, without an intermediate FP16 cast.
     casted_grad = tex.grouped_quantize(
-        gemm_grad, quantizer_set.dgrad, group_sizes, flatten_axis=flatten_axis_k
+        gemm_grad,
+        quantizer_set.dgrad,
+        group_sizes,
+        flatten_axis=flatten_axis_k,
+        dq_dtype=input_meta.dtype,
     )
 
     dgrad_contracting_dims = (g_contracting_dim, k_contracting_dim)
@@ -558,7 +564,6 @@ def _grouped_dense_bwd_rule(
         dgrad_kernel_T,
         contracting_dims=dgrad_contracting_dims,
         precision=precision,
-        preferred_element_type=gemm_grad.dtype,
         group_offset=group_offset,
     )
 
@@ -567,7 +572,6 @@ def _grouped_dense_bwd_rule(
         wgrad_grad,
         contracting_dims=wgrad_contracting_dims,
         precision=precision,
-        preferred_element_type=gemm_grad.dtype,
         group_offset=group_offset,
     )
 
