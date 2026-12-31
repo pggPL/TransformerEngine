@@ -285,11 +285,15 @@ class _UnfusedDotProductAttention(nn.Module):  # pylint: disable=too-few-public-
         ), f"output={attn_weights.dtype}, input={input_dtype}"
         if self.transpose_batch_sequence:
             if is_gqa:
-                return jnp.einsum("bhgqk,kbhd->qbhgd", attn_weights, value).reshape(query.shape)
+                return jnp.einsum("bhgqk,kbhd->qbhgd", attn_weights, value).reshape(
+                    (*query.shape[:-1], value.shape[-1])
+                )
             return jnp.einsum("bhqk,kbhd->qbhd", attn_weights, value)
 
         if is_gqa:
-            return jnp.einsum("bhgqk,bkhd->bqhgd", attn_weights, value).reshape(query.shape)
+            return jnp.einsum("bhgqk,bkhd->bqhgd", attn_weights, value).reshape(
+                (*query.shape[:-1], value.shape[-1])
+            )
 
         return jnp.einsum("bhqk,bkhd->bqhd", attn_weights, value)
 
@@ -831,7 +835,7 @@ class DotProductAttention(nn.Module):  # pylint: disable=too-few-public-methods
         batch_dim = 1 - sequence_dim
         batch_size = query.shape[batch_dim]
         seqlen_q = query.shape[sequence_dim]
-        if qkv_layout == QKVLayout.BS3HD:
+        if qkv_layout.is_qkvpacked():
             seqlen_kv = seqlen_q
         else:
             seqlen_kv = key.shape[sequence_dim]
@@ -1704,12 +1708,12 @@ class MultiHeadAttention(nn.Module):  # pylint: disable=too-few-public-methods
             )
             if is_initialized:
                 if self.transpose_batch_sequence:
-                    length, batch, num_attention_heads, head_dim = cached_key.value.shape
-                    expected_shape = (1, batch, num_attention_heads, head_dim)
+                    length, batch, _, head_dim = cached_key.value.shape
+                    expected_shape = (1, batch, self.num_attention_heads, head_dim)
                     one_hot_indices_shape = (length, 1, 1, 1)
                 else:
-                    batch, length, num_attention_heads, head_dim = cached_key.value.shape
-                    expected_shape = (batch, 1, num_attention_heads, head_dim)
+                    batch, length, _, head_dim = cached_key.value.shape
+                    expected_shape = (batch, 1, self.num_attention_heads, head_dim)
                     one_hot_indices_shape = (1, length, 1, 1)
 
                 # Sanity shape check of cached key against input query.
@@ -1893,6 +1897,11 @@ class RelativePositionBiases(nn.Module):  # pylint: disable=too-few-public-metho
             negative_rp = np.maximum(negative_rp, 0)
 
         rpb_max_exact = rpb_num_buckets // 2
+        if rpb_max_exact <= 0 or self.max_distance <= rpb_max_exact:
+            raise ValueError(
+                "Relative position bias requires at least two buckets per direction and "
+                "max_distance greater than half the bucket count per direction."
+            )
         rpb_is_small = negative_rp < rpb_max_exact
         rpb_val_if_large = rpb_max_exact + (
             np.log(negative_rp.astype(np.float32) / rpb_max_exact + np.finfo(np.float32).eps)
@@ -2532,9 +2541,11 @@ class TransformerLayer(nn.Module):  # pylint: disable=too-few-public-methods
         z = hidden_dropout(z, deterministic)
         if self.drop_path > 0.0:
             drop_path_shape = _generate_drop_path_shape(z.shape, batch_dim)
-            z = nn.Dropout(rate=self.drop_path, broadcast_dims=drop_path_shape)(
-                z, deterministic=deterministic
-            )
+            z = nn.Dropout(
+                rate=self.drop_path,
+                broadcast_dims=drop_path_shape,
+                rng_collection=self.dropout_rng_name,
+            )(z, deterministic=deterministic)
         z = z + residual
 
         if self.output_layernorm:

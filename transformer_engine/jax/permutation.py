@@ -642,6 +642,9 @@ def sort_chunks_by_index(
     row_id_map : jnp.ndarray
         Row ID map for reversing the sort.
     """
+    # Keep the flattening outside the custom VJP so its transpose restores batch and sequence.
+    if inp.ndim == 3:
+        inp = inp.reshape((inp.shape[0] * inp.shape[1], inp.shape[-1]))
     return _sort_chunks_by_index(inp, split_sizes, sorted_indices)
 
 

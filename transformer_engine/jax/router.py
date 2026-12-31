@@ -156,7 +156,7 @@ def fused_topk_with_score_function(
         - BITMAP_U8: ``uint8[num_tokens, ceil(num_experts/8)]``; LSB-first bit-packed
           along the expert axis.
     """
-    if not isinstance(scaling_factor, (int, float)):
+    if not compute_aux_scores and not isinstance(scaling_factor, (int, float)):
         raise TypeError(
             f"scaling_factor must be a Python float or int, not {type(scaling_factor).__name__}. "
             "If you used jnp.sqrt() or similar, use math.sqrt() instead."

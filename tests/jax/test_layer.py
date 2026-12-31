@@ -21,7 +21,13 @@ from utils import DecoderLayer as RefDecoderLayer
 from utils import EncoderLayer as RefEncoderLayer
 
 from transformer_engine.common import recipe
-from transformer_engine.jax.flax import TransformerLayer, TransformerLayerType
+from transformer_engine.jax.flax import (
+    DenseGeneral,
+    LayerNormDenseGeneral,
+    LayerNormMLP,
+    TransformerLayer,
+    TransformerLayerType,
+)
 from transformer_engine.jax.quantize import (
     get_global_quantize_recipe,
     get_quantize_config_with_recipe,
@@ -586,3 +592,73 @@ class TestDecoderLayer(BaseTester):
     """
 
     runner = DecoderRunner
+
+
+def test_dense_lora_contracts_requested_axis():
+    """The base projection and adapter must reduce the same input dimension."""
+    layer = DenseGeneral(
+        features=16,
+        axis=1,
+        use_bias=False,
+        kernel_init=flax.linen.initializers.ones,
+        enable_low_rank_adaptation=True,
+        low_rank_adaptation_dim=2,
+    )
+    x = jnp.arange(2 * 16 * 8, dtype=jnp.float32).reshape(2, 16, 8)
+    variables = flax.core.unfreeze(layer.init(jax.random.PRNGKey(0), x))
+    params = variables["params"]
+    params["lora_b_kernel"] = jax.tree.map(jnp.ones_like, params["lora_b_kernel"])
+    expected = 3 * x.sum(axis=1)[..., None]
+    assert_allclose(layer.apply(variables, x), jnp.broadcast_to(expected, (2, 8, 16)))
+    dx = jax.grad(lambda inputs: layer.apply(variables, inputs).sum())(x)
+    assert_allclose(dx, jnp.full_like(x, 3 * 16))
+
+
+@pytest.mark.parametrize("callable_activation", [True, False])
+def test_mlp_unfused_activation(callable_activation):
+    """Check callable activations and custom clamping in the unfused MLP."""
+    layer = LayerNormMLP(
+        intermediate_dim=16,
+        enable_layernorm=False,
+        kernel_init=flax.linen.initializers.ones,
+        activations=(jnp.square,) if callable_activation else ("clamped_silu", "clamped_linear"),
+        activation_params=None if callable_activation else {"limit": 1.0, "glu_linear_offset": 0.5},
+    )
+    x = jnp.full((16, 16), 0.125, dtype=jnp.float32)
+    (out, _), _ = layer.init_with_output(jax.random.PRNGKey(0), x)
+    hidden = 4.0 if callable_activation else jax.nn.sigmoid(1.702) * 1.5
+    assert_allclose(out, jnp.full_like(x, 16 * hidden))
+
+
+@pytest.mark.parametrize("mlp", [True, False])
+@pytest.mark.parametrize("fp8_recipe", QUANTIZE_RECIPES)
+def test_fp8_lora_uses_normalized_input(mlp, fp8_recipe):
+    """Requesting the intermediate normalization result must not change LoRA."""
+    kwargs = dict(enable_low_rank_adaptation=True, low_rank_adaptation_dim=4, dtype=jnp.bfloat16)
+    layer = (
+        LayerNormMLP(intermediate_dim=128, **kwargs)
+        if mlp
+        else LayerNormDenseGeneral(features=128, **kwargs)
+    )
+    x = jax.random.normal(jax.random.PRNGKey(0), (128, 128), dtype=jnp.bfloat16) + 2
+    with autocast(enabled=True, recipe=fp8_recipe, mesh_resource=MeshResource()):
+        reference = layer.clone(return_layernorm_output=True)
+        variables = flax.core.unfreeze(reference.init(jax.random.PRNGKey(1), x))
+        params = variables["params"]
+        for prefix in ("wi_", "wo_") if mlp else ("",):
+            name = prefix + "lora_b_kernel"
+            params[name] = jax.tree.map(jnp.ones_like, params[name])
+        expected, _ = reference.apply(variables, x)
+        actual, _ = layer.apply(variables, x)
+        assert_allclose(actual, expected)
+
+
+@pytest.mark.parametrize("fp8_recipe", QUANTIZE_RECIPES)
+def test_fp8_mlp_small_dropout(fp8_recipe):
+    """A positive dropout rate still requires a training RNG below 0.001."""
+    layer = LayerNormMLP(intermediate_dim=128, intermediate_dropout_rate=0.0005, dtype=jnp.bfloat16)
+    x = jax.random.normal(jax.random.PRNGKey(0), (128, 128), dtype=jnp.bfloat16)
+    with autocast(enabled=True, recipe=fp8_recipe, mesh_resource=MeshResource()):
+        variables = layer.init(jax.random.PRNGKey(1), x, deterministic=True)
+        with pytest.raises(flax.errors.InvalidRngError, match="dropout"):
+            layer.apply(variables, x, deterministic=False)

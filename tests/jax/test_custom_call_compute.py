@@ -1799,6 +1799,44 @@ GROUPED_DENSE_INPUT_SHAPES = [
 ]
 
 
+def test_grouped_dense_fp32_output_vjp():
+    x = jnp.ones((64, 32), jnp.bfloat16)
+    kernel = jnp.ones((2, 32, 32), jnp.bfloat16)
+    bias = jnp.zeros((2, 32), jnp.float32)
+    group_sizes = jnp.array([32, 32], jnp.int32)
+
+    def apply(x, kernel, bias):
+        return grouped_dense(x, kernel, group_sizes, bias=bias, preferred_element_type=jnp.float32)
+
+    # Every row and column sums to 16 * delta, or zero if rounded to BF16 first.
+    delta = 2**-10
+    grad = jnp.tile(jnp.array([[1 + delta, -1], [-1, 1 + delta]], jnp.float32), (32, 16))
+    out, pullback = jax.vjp(jit(apply), x, kernel, bias)
+    assert out.dtype == jnp.float32
+    for actual, primal in zip(pullback(grad), (x, kernel, bias)):
+        assert actual.dtype == primal.dtype
+        assert_allclose(actual, jnp.full_like(primal, 16 * delta), rtol=0, atol=0)
+
+
+def test_grouped_dense_fp32_bias_with_bf16_output():
+    x = jnp.ones((64, 32), jnp.bfloat16)
+    kernel = jnp.ones((2, 32, 32), jnp.bfloat16)
+    bias = jnp.ones((2, 32), jnp.float32)
+    group_sizes = jnp.array([32, 32], jnp.int32)
+
+    def apply(bias):
+        return grouped_dense(x, kernel, group_sizes, bias=bias)
+
+    out, pullback = jax.vjp(jit(apply), bias)
+    assert out.dtype == jnp.bfloat16
+    assert_allclose(out, jnp.full_like(out, 33), rtol=0, atol=0)
+    grad = jnp.ones_like(out).at[0].set(1 + 2**-7)
+    (dbias,) = pullback(grad)
+    assert dbias.dtype == bias.dtype
+    expected = grad.reshape(2, 32, 32).sum(axis=1, dtype=jnp.float32)
+    assert_allclose(dbias, expected, rtol=0, atol=0)
+
+
 @pytest_parametrize_wrapper("input_shape", GROUPED_DENSE_INPUT_SHAPES)
 class TestGroupedDense:
     def _ref_grouped_dense(self, lhs, rhs, bias, group_sizes, contracting_dims):

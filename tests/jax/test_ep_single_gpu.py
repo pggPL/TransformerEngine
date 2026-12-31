@@ -4,6 +4,8 @@
 
 """Single-GPU coverage for the EP=1 local-permutation path."""
 
+from types import SimpleNamespace
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -60,6 +62,15 @@ def test_ep_finalize_is_idempotent(monkeypatch, ep_size):
     # Other EP APIs must continue to reject use before bootstrap.
     with pytest.raises(RuntimeError, match="EpConfig has not been set"):
         ep_extensions.get_ep_config()
+
+
+def test_multi_rank_dispatch_requires_float32_weights(monkeypatch):
+    monkeypatch.setattr(ep_extensions, "get_ep_config", lambda: SimpleNamespace(ep_size=2))
+    indices = jnp.zeros((2, 1), dtype=jnp.int32)
+    tokens = jnp.ones((2, 8), dtype=jnp.bfloat16)
+    weights = jnp.ones((2, 1), dtype=jnp.bfloat16)
+    with pytest.raises(TypeError, match="topk_weights.*float32"):
+        ep_dispatch(EpLayerConfig(top_k=1), indices, tokens, weights, recv_capacity_per_rank=2)
 
 
 def test_ep1_bootstrap_dispatch_combine_and_gradients():

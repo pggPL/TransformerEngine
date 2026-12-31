@@ -9,6 +9,7 @@ It implements matrix multiplication with optional bias addition and supports
 customizable contracting dimensions for flexible tensor operations.
 """
 
+from dataclasses import replace
 from typing import Tuple, Sequence
 from functools import partial
 import warnings
@@ -351,7 +352,8 @@ def grouped_dense(
         group_sizes: 1D array of shape (G,) specifying the size of each group
         contracting_dims: Tuple of sequences specifying which dimensions to contract
                           (currently only supports ((1,), (1,)))
-        bias: Bias tensor of shape (G, N)
+        bias: Bias tensor of shape (G, N), cast to the output dtype for unquantized GEMM.
+            Its gradient is reduced in FP32 before conversion to the original bias dtype.
         precision: JAX precision for the GEMM operation
         preferred_element_type: Preferred data type for the output tensor
         group_offset: 1D array containing offsets for each group (not yet implemented)
@@ -419,7 +421,10 @@ def _grouped_dense_fwd_rule(
     quantizer_set,
     kernel_fsdp_info,
 ):
-    use_bias = bias is not None
+    bias_meta = jnp.empty(0, dtype=bias.dtype) if bias is not None else None
+    # The unquantized cuBLASLt epilogue requires the output and bias dtypes to match.
+    if bias is not None and quantizer_set == noop_quantizer_set:
+        bias = bias.astype(preferred_element_type or x.dtype)
 
     kernel_fsdp_mesh_axis, kernel_fsdp_axis_idx = kernel_fsdp_info
     kernel_fsdp_enabled = kernel_fsdp_mesh_axis is not None
@@ -483,11 +488,29 @@ def _grouped_dense_fwd_rule(
         ),
         x.shape,
         kernel.shape,
-        use_bias,
+        # Zero-length residuals carry primal types without keeping the input buffers live.
+        bias_meta,
         quantizer_set,
         flatten_axis_k,
+        jnp.empty(0, dtype=x.dtype),
     )
     return output, ctx
+
+
+def _grouped_backward_inputs(grad, ctx_x, ctx_kernel, input_meta, quantizer_set):
+    # A wider output can carry gradient differences smaller than one unit in
+    # the primal dtype. Preserve them through the unquantized contractions.
+    if (
+        grad.dtype == jnp.float32
+        and grad.dtype != input_meta.dtype
+        and quantizer_set == noop_quantizer_set
+    ):
+        return (
+            grad,
+            replace(ctx_x, data=ctx_x.data.astype(grad.dtype)),
+            replace(ctx_kernel, data=ctx_kernel.data.astype(grad.dtype)),
+        )
+    return grad.astype(input_meta.dtype), ctx_x, ctx_kernel
 
 
 def _grouped_dense_bwd_rule(
@@ -505,9 +528,10 @@ def _grouped_dense_bwd_rule(
         ctx_kernel,
         x_shape,
         kernel_shape,
-        use_bias,
+        bias_meta,
         quantizer_set,
         flatten_axis_k,
+        input_meta,
     ) = ctx
 
     # The 1 in range is for excluding the group dimension (shall we use the hardcoded results below?)
@@ -520,8 +544,11 @@ def _grouped_dense_bwd_rule(
         dim for dim in range(1, len(kernel_shape)) if dim not in fwd_k_contracting_dims
     )
 
+    gemm_grad, ctx_x, ctx_kernel = _grouped_backward_inputs(
+        grad, ctx_x, ctx_kernel, input_meta, quantizer_set
+    )
     casted_grad = tex.grouped_quantize(
-        grad, quantizer_set.dgrad, group_sizes, flatten_axis=flatten_axis_k
+        gemm_grad, quantizer_set.dgrad, group_sizes, flatten_axis=flatten_axis_k
     )
 
     dgrad_contracting_dims = (g_contracting_dim, k_contracting_dim)
@@ -542,7 +569,7 @@ def _grouped_dense_bwd_rule(
         dgrad_kernel_T,
         contracting_dims=dgrad_contracting_dims,
         precision=precision,
-        preferred_element_type=preferred_element_type,
+        preferred_element_type=gemm_grad.dtype,
         group_offset=group_offset,
     )
 
@@ -551,13 +578,18 @@ def _grouped_dense_bwd_rule(
         wgrad_grad,
         contracting_dims=wgrad_contracting_dims,
         precision=precision,
-        preferred_element_type=preferred_element_type,
+        preferred_element_type=gemm_grad.dtype,
         group_offset=group_offset,
     )
 
     group_sizes_grad = None
-    dbias = tex.grouped_dbias(grad, group_sizes) if use_bias else None
+    dbias = None
+    if bias_meta is not None:
+        bias_grad = grad.astype(jnp.float32) if bias_meta.dtype == jnp.float32 else grad
+        dbias = tex.grouped_dbias(bias_grad, group_sizes).astype(bias_meta.dtype)
 
+    dgrad = dgrad.astype(input_meta.dtype)
+    wgrad = wgrad.astype(input_meta.dtype)
     return dgrad, wgrad, group_sizes_grad, dbias, quantizer_set
 
 

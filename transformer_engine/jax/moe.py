@@ -2355,9 +2355,15 @@ def moe(
     resolved through the active Flax rules. The selected MeshResource is also used by internal TE sharding
     in both forward and backward, independently of an enclosing global context.
 
+    Supply all three expert biases (wi_0_bias, wi_1_bias, wo_bias) together, or omit all three.
+
     See module docstring for the rest of the parameter semantics and the
     surrounding design rationale.
     """
+    if not ((wi_0_bias is None) == (wi_1_bias is None) == (wo_bias is None)):
+        raise ValueError(
+            "wi_0_bias, wi_1_bias and wo_bias must be provided together or all omitted"
+        )
     if not isinstance(use_cudnn_fusion, bool):
         raise TypeError("use_cudnn_fusion must be a bool")
     if dispatch_quantizer is not None and not isinstance(dispatch_quantizer, Quantizer):
