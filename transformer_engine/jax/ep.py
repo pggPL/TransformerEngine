@@ -340,6 +340,7 @@ def ep_dispatch(cfg, topk_idx, tokens, topk_weights, recv_capacity_per_rank):
 
     ``cfg`` is a per-layer ``EpLayerConfig``; distinct layers may share a
     ``cfg``. ``handle_mem`` may be relocated between calls (e.g. under ``lax.scan``).
+    Multi-rank dispatch requires float32 routing weights.
     Inputs are ``[..., H]`` with only the leading dim sharded as ``ep`` or
     ``(dp, ep)``. Returns
     ``(recv_tokens, recv_topk_weights, handle_mem, token_counts, total_recv_tokens)``;
@@ -362,6 +363,8 @@ def _dispatch_fwd(cfg, topk_idx, tokens, topk_weights, recv_capacity_per_rank):
         raise TypeError(
             f"ep_dispatch: topk_weights must be a floating dtype; got {topk_weights.dtype}."
         )
+    if topk_weights.dtype != jnp.float32 and tex.ep.get_ep_config().ep_size > 1:
+        raise TypeError("ep_dispatch: topk_weights must be float32 for multi-rank dispatch")
     recv_tokens, recv_topk_weights, token_counts, total_recv_tokens, handle_mem = (
         tex.ep_prepare_and_dispatch_fwd(cfg, topk_idx, tokens, topk_weights, recv_capacity_per_rank)
     )

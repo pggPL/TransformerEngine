@@ -1304,6 +1304,7 @@ def grouped_quantize(
     quantizer: GroupedQuantizer,
     group_sizes: jnp.ndarray = None,
     flatten_axis: int = -1,
+    dq_dtype: Optional[jnp.dtype] = None,
 ) -> Union[GroupedScaledTensor1x, GroupedNoScaleTensor]:
     """Quantize a tensor in grouped manner.
 
@@ -1316,6 +1317,7 @@ def grouped_quantize(
         quantizer: The quantizer to use for quantization
         group_sizes: Array of ints containing the size of each group (default: None)
         flatten_axis: The axis along which the tensor could be flattened to 2D (default: -1)
+        dq_dtype: Dequantized dtype for scaled operands, defaulting to the input dtype.
 
     Returns:
         A GroupedScaledTensor1x containing the quantized data
@@ -1349,7 +1351,9 @@ def grouped_quantize(
         group_sizes = jnp.ones(x.shape[0], dtype=jnp.int32)
 
     if not GroupedQuantizePrimitive.enabled():
-        return quantizer.quantize(x, flatten_axis=flatten_axis, group_sizes=group_sizes)
+        return quantizer.quantize(
+            x, flatten_axis=flatten_axis, group_sizes=group_sizes, dq_dtype=dq_dtype
+        )
     n_groups = group_sizes.size
     original_shape = x.shape
     n_quantizers = len(quantizer.quantizers)
@@ -1424,7 +1428,7 @@ def grouped_quantize(
         colwise_data=colwise_casted_output,
         colwise_scale_inv=colwise_scale_inv,
         scaling_mode=quantizer.scaling_mode,
-        dq_dtype=x.dtype,
+        dq_dtype=x.dtype if dq_dtype is None else dq_dtype,
         q_layout=quantizer.q_layout,
         data_layout=quantizer.get_data_layout(),
         flatten_axis=flatten_axis,

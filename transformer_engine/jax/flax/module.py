@@ -27,6 +27,7 @@ from ..layernorm import layernorm
 from ..layernorm_dense import layernorm_dense
 from ..layernorm_mlp import layernorm_mlp
 from ..activation import activation
+from ..cpp_extensions.activation import ActivationParams
 from ..softmax import softmax, SoftmaxFusionType
 from ..sharding import with_sharding_constraint_by_logical_axes
 from ..attention import AttnSoftmaxType
@@ -541,12 +542,22 @@ class DenseGeneral(TransformerEngineBase):
         else:
             bias = None
 
+        # Both the dense VJP and LoRA contract the trailing dimensions.
+        input_axes = self.input_axes
+        trailing = tuple(range(inputs.ndim - len(axis), inputs.ndim))
+        if axis != trailing:
+            perm = tuple(i for i in range(inputs.ndim) if i not in axis) + axis
+            inputs = jnp.transpose(inputs, perm)
+            if input_axes:
+                input_axes = tuple(input_axes[i] for i in perm)
+            axis = trailing
+
         contract_ind = tuple(range(0, len(axis)))
         y = dense(
             inputs,
             kernel,
             contracting_dims=(axis, contract_ind),
-            input_axes=self.input_axes,
+            input_axes=input_axes,
             kernel_axes=self.kernel_axes,
             quantizer_set=quantizer_set,
             transpose_batch_sequence=self.transpose_batch_sequence,
@@ -748,6 +759,7 @@ class LayerNormDenseGeneral(TransformerEngineBase):
             quantizer_set != noop_quantizer_set
             and not self.return_layernorm_output
             and self.enable_layernorm
+            and not self.enable_low_rank_adaptation
         )
 
         if self.enable_layernorm:
@@ -1078,6 +1090,7 @@ class LayerNormMLP(TransformerEngineBase):
             ffn1_quantizer_set != noop_quantizer_set
             and not self.return_layernorm_output
             and self.enable_layernorm
+            and not self.enable_low_rank_adaptation
         )
 
         gated_act_pool = [
@@ -1091,9 +1104,7 @@ class LayerNormMLP(TransformerEngineBase):
         act_pool = [("gelu",), ("silu",), ("relu",), ("quick_gelu",), ("squared_relu",)]
         normalized_acts = []
         for act in self.activations:
-            if not isinstance(act, str):
-                return False
-            normalized_acts.append(act.lower())
+            normalized_acts.append(act.lower() if isinstance(act, str) else act)
         normalized_acts = tuple(
             reversed(normalized_acts)
             if (normalized_acts[0] == "linear" or normalized_acts[0] == "clamped_linear")
@@ -1103,7 +1114,9 @@ class LayerNormMLP(TransformerEngineBase):
         is_act_implemented = normalized_acts in (gated_act_pool + act_pool)
 
         use_fused_layernorm_mlp = (
-            fuse_layernorm and is_act_implemented and self.intermediate_dropout_rate < 1e-3
+            fuse_layernorm
+            and is_act_implemented
+            and (self.intermediate_dropout_rate == 0.0 or deterministic)
         )
         # LayerNorm
         if self.enable_layernorm:
@@ -1252,11 +1265,10 @@ class LayerNormMLP(TransformerEngineBase):
                 )
 
             if self.enable_low_rank_adaptation:
-                wi_lora_a_kernel_each_shape = (
-                    kernel_1_each_shape[: len(axis)],
+                wi_lora_a_kernel_each_shape = kernel_1_each_shape[: len(axis)] + (
                     self.low_rank_adaptation_dim,
                 )
-                wi_lora_a_kernel_axes = (None,) * len(wi_lora_a_kernel_each_shape + 1)
+                wi_lora_a_kernel_axes = (None,) * (len(wi_lora_a_kernel_each_shape) + 1)
                 wi_lora_a_kernel = self.param(
                     "wi_lora_a_kernel",
                     nn.with_logical_partitioning(kernel_1_init, wi_lora_a_kernel_axes),
@@ -1293,7 +1305,12 @@ class LayerNormMLP(TransformerEngineBase):
 
             x = checkpoint_name(x, self.ffn1_ckpt_name)
             if is_act_implemented:
-                z = activation(x, normalized_acts)
+                act_params = (
+                    ActivationParams.create(normalized_acts, **self.activation_params)
+                    if self.activation_params
+                    else None
+                )
+                z = activation(x, normalized_acts, act_params=act_params)
             else:
                 activations = []
                 x = jnp.split(x, num_activations, axis=-2)
