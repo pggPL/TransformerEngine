@@ -455,7 +455,6 @@ def test_fused_scores_for_aux_loss(dtype, num_tokens, num_experts, topk, score_f
             topk=topk,
             score_function=score_function,
             compute_aux_scores=True,
-            scaling_factor=jnp.asarray(2.0),  # Ignored for auxiliary scores.
         )
     )
     scores_fused, routing_map_fused = fused_fwd_fn(logits)

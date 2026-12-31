@@ -497,22 +497,6 @@ def _grouped_dense_fwd_rule(
     return output, ctx
 
 
-def _grouped_backward_inputs(grad, ctx_x, ctx_kernel, input_meta, quantizer_set):
-    # A wider output can carry gradient differences smaller than one unit in
-    # the primal dtype. Preserve them through the unquantized contractions.
-    if (
-        grad.dtype == jnp.float32
-        and grad.dtype != input_meta.dtype
-        and quantizer_set == noop_quantizer_set
-    ):
-        return (
-            grad,
-            replace(ctx_x, data=ctx_x.data.astype(grad.dtype)),
-            replace(ctx_kernel, data=ctx_kernel.data.astype(grad.dtype)),
-        )
-    return grad.astype(input_meta.dtype), ctx_x, ctx_kernel
-
-
 def _grouped_dense_bwd_rule(
     contracting_dims, precision, preferred_element_type, group_offset, kernel_fsdp_info, ctx, grad
 ):
@@ -544,9 +528,14 @@ def _grouped_dense_bwd_rule(
         dim for dim in range(1, len(kernel_shape)) if dim not in fwd_k_contracting_dims
     )
 
-    gemm_grad, ctx_x, ctx_kernel = _grouped_backward_inputs(
-        grad, ctx_x, ctx_kernel, input_meta, quantizer_set
-    )
+    # Keep wide cotangents through both unquantized contractions.
+    gemm_grad = grad
+    if grad.dtype != input_meta.dtype:
+        if grad.dtype == jnp.float32 and quantizer_set == noop_quantizer_set:
+            ctx_x = replace(ctx_x, data=ctx_x.data.astype(grad.dtype))
+            ctx_kernel = replace(ctx_kernel, data=ctx_kernel.data.astype(grad.dtype))
+        else:
+            gemm_grad = grad.astype(input_meta.dtype)
     casted_grad = tex.grouped_quantize(
         gemm_grad, quantizer_set.dgrad, group_sizes, flatten_axis=flatten_axis_k
     )

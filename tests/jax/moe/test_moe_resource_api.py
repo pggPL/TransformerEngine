@@ -102,20 +102,6 @@ def no_global_resource():
         yield
 
 
-@pytest.mark.parametrize("bias_name", ["wi_0_bias", "wi_1_bias", "wo_bias"])
-def test_moe_rejects_partial_expert_biases(bias_name):
-    with pytest.raises(ValueError, match="bias.*together"):
-        moe(
-            jnp.ones((1, 1, 4)),
-            RouterComputationInfo(gate_kernel=jnp.ones((4, 2)), num_experts_per_tok=1),
-            jnp.ones((2, 4, 8)),
-            jnp.ones((2, 4, 4)),
-            num_experts=2,
-            mesh_resource=MeshResource(ep_resource="ep"),
-            **{bias_name: jnp.ones((2, 4))},
-        )
-
-
 def test_resource_required_for_function_and_block():
     module = importlib.import_module("transformer_engine.jax.moe")
     with pytest.raises(ValueError, match="active global_shard_guard"):

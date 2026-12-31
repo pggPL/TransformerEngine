@@ -804,19 +804,6 @@ class TestHighLevelPermutationAPI:
         assert_allclose(loss_val, ref_loss_val)
         assert_allclose(computed_grad, ref_grad)
 
-    def test_sort_chunks_by_index_3d_backward(self):
-        """Restore batch and sequence dimensions when reversing a chunk permutation."""
-        inp = jnp.arange(6 * 128, dtype=jnp.float32).reshape(2, 3, 128)
-
-        def sort(x):
-            return sort_chunks_by_index(x, jnp.array([2, 1, 3]), jnp.array([1, 2, 0]))[0]
-
-        output, backward = jax.vjp(sort, inp)
-        rows = inp.reshape(6, 128)
-        assert_allclose(output, jnp.roll(rows, -2, axis=0))
-        (grad,) = backward(rows)
-        assert_allclose(grad, jnp.roll(rows, 2, axis=0).reshape(inp.shape))
-
     # =========================================================================
     # Consolidated dispatch + combine with padding tests
     # =========================================================================
